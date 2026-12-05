@@ -128,6 +128,14 @@ impl Bridge {
             } else {
                 "preserve"
             },
+            // Steam Cloud Sync engine: user-controlled via the GUI checkbox
+            // (Steam section), persisted in settings.toml. Default off.
+            "--sync-engine",
+            if settings.sync_engine {
+                "true"
+            } else {
+                "false"
+            },
         ]);
         if !tunnel_args.is_empty() {
             command.args(&tunnel_args);

@@ -34,6 +34,10 @@ pub struct Settings {
     pub router_ip: String,
     pub prefix_len: u8,
     pub crossplay: bool,
+    /// Steam Cloud Sync engine master switch (the --sync-engine flag of the
+    /// bridge). Default OFF: the era console keeps its saves purely local
+    /// unless the user explicitly opts in. Only changeable while signed out.
+    pub sync_engine: bool,
     pub tunnel: Option<TunnelSettings>,
 }
 impl Default for Settings {
@@ -44,6 +48,7 @@ impl Default for Settings {
             router_ip: String::new(),
             prefix_len: 24,
             crossplay: true,
+            sync_engine: false,
             tunnel: None,
         }
     }
@@ -325,6 +330,57 @@ impl Settings {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let text = toml::to_string_pretty(self)
             .map_err(|_| io::Error::other("Could not encode settings"))?;
-        std::fs::write(path, text)
+        write_settings_resilient(&path, &text)
+    }
+
+    /// Save the BASIC (LAN) settings without letting a stale/invalid
+    /// [tunnel] section veto the write. Used by the Confirm flow: a user
+    /// setting the PS3 IP must not be blocked by a leftover tunnel config
+    /// from an abandoned experiment — that config is already on disk and
+    /// stays byte-identical; re-pairing replaces it wholesale.
+    /// SAFETY: not silent — an invalid tunnel logs a loud warning, the
+    /// GUI notes it, and Bridge::start re-runs tunnel_plan() independently,
+    /// so an invalid tunnel can never be *used*, only stored.
+    pub fn save_ignoring_invalid_tunnel(&self) -> io::Result<()> {
+        self.validate().map_err(io::Error::other)?;
+        if let Err(e) = self.tunnel_plan() {
+            // Only warn when a [tunnel] section is actually PRESENT but
+            // invalid — an absent section is the normal pre-pairing state
+            // in the SPAKE2 flow, not a problem (tunnel_plan() reports
+            // "No tunnel settings." for None, which was pure noise).
+            if self.tunnel.is_some() {
+                eprintln!(
+                    "[settings] WARNING: existing [tunnel] section is invalid ({e}) — \
+                     kept unchanged; pair again to replace it."
+                );
+            }
+        }
+        let path = Self::path()?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let text = toml::to_string_pretty(self)
+            .map_err(|_| io::Error::other("Could not encode settings"))?;
+        write_settings_resilient(&path, &text)
+    }
+}
+
+/// Permission-healing settings write (non-sudo fix): an earlier sudo run
+/// leaves settings.toml owned by root; a plain write then fails with
+/// PermissionDenied for the regular user even though their config DIRECTORY
+/// is user-owned. Writing a sibling temp file and renaming it over the old
+/// entry only needs directory write access, so the stale root-owned file
+/// gets replaced cleanly. Any other write error propagates unchanged.
+pub(crate) fn write_settings_resilient(path: &std::path::Path, text: &str) -> io::Result<()> {
+    match std::fs::write(path, text) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let tmp = path.with_extension("toml.new");
+            std::fs::write(&tmp, text)?;
+            std::fs::rename(&tmp, path).map_err(|e2| {
+                io::Error::other(format!(
+                    "{e}; replacing the old (possibly root-owned) file failed: {e2}"
+                ))
+            })
+        }
+        Err(e) => Err(e),
     }
 }

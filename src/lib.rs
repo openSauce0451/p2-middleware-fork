@@ -9,6 +9,9 @@ pub mod tunnel_setup;
 pub mod control;
 mod control_common;
 
+// Platform-neutral: SPAKE2 pairing orchestration works on Linux AND Windows.
+pub mod pairing_app;
+
 #[cfg(windows)]
 pub mod control_win;
 #[cfg(windows)]

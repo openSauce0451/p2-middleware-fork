@@ -202,61 +202,119 @@ fn tproxy_route_exists() -> bool {
 // never tries to remove a half-installed divert.
 // ---------------------------------------------------------------------------
 
+/// Is `alias` assigned as a /32 anywhere (or on `iface` if given)?
+/// Diverting to an unassigned address makes the kernel answer ICMP
+/// port-unreachable — observed live, frame 3262.
+#[cfg(target_os = "linux")]
+fn iface_holds_alias(alias: Ipv4Addr, iface: Option<&str>) -> bool {
+    let mut args: Vec<String> = vec!["addr".into(), "show".into()];
+    if let Some(dev) = iface {
+        args.push(dev.to_string());
+    }
+    let out = Command::new("ip").args(&args).output().ok();
+    match out {
+        Some(o) if o.status.success() => {
+            let needle = format!("{alias}/32");
+            String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.trim().contains(&needle))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn ensure_tproxy_divert(
     alias: Ipv4Addr,
-    iface: &str,
+    iface: &str,       // kept for the journal; no longer in the rule
     port: u16,
 ) -> Result<(), &'static str> {
+    use p2_bridge_core::gateway::event;
+    use serde_json::json;
+
     if !privileged() {
         return Err("tproxy_requires_root");
     }
+    // Hard precondition: the alias must be assigned BEFORE we divert to it.
+    if !iface_holds_alias(alias, None) {
+        event("tunnel_divert_blocked", json!({
+            "reason": "alias_not_assigned",
+            "alias": alias.to_string(),
+        }));
+        return Err("tproxy_alias_not_assigned");
+    }
+
     let dst = alias.to_string();
     let on_port = port.to_string();
+    // NOTE: deliberately NO `-i <iface>` match. `-d <alias>` is already
+    // exact. The previous shape existed-but-never-matched when the
+    // configured iface name drifted from the real NIC: `iptables -C`
+    // verification passed (it re-checks OUR rule, not reality) while
+    // traffic on enp39s0 fell through and drew ICMP port-unreachable
+    // from the kernel (p2test frame 3262, port 57090).
     let rule: Vec<&str> = vec![
-        "-i", iface, "-p", "udp", "-d", &dst,
+        "-p", "udp", "-d", &dst,
         "-j", "TPROXY", "--on-port", &on_port, "--tproxy-mark", TPROXY_MARK,
     ];
 
-    // 1. mangle divert rule (idempotent via -C).
     if !tproxy_rule_exists(&rule) {
         let mut args: Vec<&str> = vec!["-t", "mangle", "-A", "PREROUTING"];
         args.extend_from_slice(&rule);
         iptables(&args).map_err(|_| "tproxy_rule_create")?;
     }
 
-    // 2. fwmark policy rule: diverted packets route via the local table.
-    // EEXIST from a leftover/concurrent rule is only an error if the rule
-    // really is absent afterwards; `ip` prints it either way.
+    // FOSSIL SWEEP — delete any surviving `-i <iface>`-scoped TPROXY rule
+    // from pre-change builds. Harmless when it matches (same target port)
+    // but interface-rename fragile, and its coexistence with the current
+    // shape made the rules listing ambiguous (observed live: both shapes
+    // present after the -i removal, one session after the other). Deleted
+    // AFTER the current shape exists, so a failed delete never strips the
+    // box of all coverage. Exact-match `-D` ignores absence; failures are
+    // tolerated (worst case: the fossil stays and the event below shows
+    // it, which is how we caught it in the first place).
+    let stale: Vec<String> = ["-i".to_string(), iface.to_string()]
+    .into_iter()
+    .chain(rule.iter().map(|s| s.to_string()))
+    .collect();
+    let mut del: Vec<String> =
+    vec!["-t".into(), "mangle".into(), "-D".into(), "PREROUTING".into()];
+    del.extend(stale);
+    let refs: Vec<&str> = del.iter().map(|s| s.as_str()).collect();
+    if iptables(&refs).is_ok() {
+        event("tunnel_divert_fossil_swept", json!({
+            "iface": iface,
+            "alias": alias.to_string(),
+        }));
+    }
+
     if !tproxy_iprule_exists() {
-        if ip(&["rule", "add", "fwmark", TPROXY_MARK, "lookup", TPROXY_TABLE,
-            "priority", "100"]).is_err()
-            && !tproxy_iprule_exists()
-            {
-                return Err("tproxy_rule_route_create");
-            }
+        ip(&["rule", "add", "fwmark", TPROXY_MARK, "lookup", TPROXY_TABLE,
+           "priority", "100"])
+        .map_err(|_| "tproxy_rule_route_create")?;
     }
 
-    // 3. local route in the policy table. `replace` is idempotent: it
-    // succeeds whether the route already exists (an unjournaled orphan
-    // from a crashed session) or not, and normalizes `local default` /
-    // `local 0.0.0.0/0` spelling mismatches away. Failure here is a
-    // genuine capability problem, not stale state.
-    ip(&["route", "replace", "local", "0.0.0.0/0", "dev", "lo",
-       "table", TPROXY_TABLE])
-    .map_err(|_| "tproxy_local_route_create")?;
-
-    // Post-write verification: prove the triplet is live, not assumed.
     if !tproxy_route_exists() {
-        // The replace succeeded but the checker disagrees: the checker's
-        // expected shape does not match what `ip` persists. Surface that
-        // distinctly instead of looping on a phantom failure.
-        eprintln!("[headless] tproxy: route replace ok but tproxy_route_exists() false; checker/glyph mismatch");
-        return Err("tproxy_route_verify");
+        ip(&["route", "replace", "local", "0.0.0.0/0", "dev", "lo",
+           "table", TPROXY_TABLE])
+        .map_err(|_| "tproxy_local_route_create")?;
     }
 
-    // Journal AFTER all effects succeeded. Advisory: worst case recovery
-    // runs deletes on absent objects, which are tolerated no-ops below.
+    // Existence is not coverage: re-verify against the ACTUAL runtime
+    // state so a rule that can never match is impossible to miss.
+    let live = Command::new("iptables")
+    .args(["-t", "mangle", "-S", "PREROUTING"])
+    .output()
+    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    .unwrap_or_default();
+    event("tunnel_divert_ready", json!({
+        "alias": alias.to_string(),
+                                       "catch_all_port": port,
+                                       "rules": live.lines()
+                                       .filter(|l| l.contains("TPROXY"))
+                                       .collect::<Vec<_>>(),
+                                       "alias_assigned": true,
+    }));
+
     let mut file = fs::OpenOptions::new()
     .write(true)
     .create(true)
@@ -288,26 +346,36 @@ pub fn remove_journalled_tproxy() {
         return;
     };
     let _dst = alias_ip.to_string();
-    let rule: Vec<String> = vec![
-        "-i".into(), iface.into(), "-p".into(), "udp".into(),
-        "-d".into(), alias.into(),
+    // Delete BOTH rule shapes: sessions journaled before the `-i` removal
+    // carry the interface-scoped rule; current ones don't.
+    let base: Vec<String> = vec![
+        "-p".into(), "udp".into(), "-d".into(), alias.into(),
         "-j".into(), "TPROXY".into(),
         "--on-port".into(), port.into(),
         "--tproxy-mark".into(), TPROXY_MARK.into(),
     ];
-    let mut args: Vec<String> = vec![
-        "-t".into(), "mangle".into(), "-D".into(), "PREROUTING".into(),
-    ];
-    args.extend(rule);
-    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let _ = iptables(&refs);
+    let with_i = {
+        let mut r = vec!["-i".to_string(), iface.to_string()];
+        r.extend(base.iter().cloned());
+        r
+    };
+    for rule in [with_i, base] {
+        let mut args: Vec<String> = vec![
+            "-t".into(), "mangle".into(), "-D".into(), "PREROUTING".into(),
+        ];
+        args.extend(rule);
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let _ = iptables(&refs);
+    }
     let _ = ip(&["rule", "del", "fwmark", TPROXY_MARK, "lookup", TPROXY_TABLE]);
     let _ = ip(&["route", "del", "local", "0.0.0.0/0", "dev", "lo",
                "table", TPROXY_TABLE]);
 }
 
-/// Diagnostics: is the divert triplet fully installed right now? Mirrors
-/// steam_bypass_active(); the helper can log a state snapshot at startup.
+// NOTE: "some TPROXY rule exists" is NOT "our divert can match."
+// Frame 3262 proved the difference: an -i-scoped rule that never
+// fired passed this check. Prefer divert_ready(alias, port) for any
+// decision; this remains a coarse machine-level diagnostic only.
 #[cfg(target_os = "linux")]
 pub fn tproxy_divert_active() -> bool {
     let args: Vec<&str> = vec!["-t", "mangle", "-S", "PREROUTING"];
