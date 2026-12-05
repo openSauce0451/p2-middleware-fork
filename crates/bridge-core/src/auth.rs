@@ -191,6 +191,10 @@ pub fn authorize_interactive(
             }
             let token = p::bytes(&fields, 3)?.unwrap_or_default();
             let account = p::bytes(&fields, 6)?.unwrap_or_default();
+            // ACCESS TOKEN (field 4): the WebAPI credential, distinct from
+            // the refresh token (field 3). Needed by the friends-dropdown
+            // WebAPI fetch (offering the refresh token yields 401).
+            let access = p::bytes(&fields, 4)?.unwrap_or_default();
             if !token.is_empty() && !account.is_empty() {
                 let auth = Authorization {
                     account_name: std::str::from_utf8(account)
@@ -198,6 +202,9 @@ pub fn authorize_interactive(
                         .into(),
                     refresh_token: std::str::from_utf8(token)
                         .map_err(|_| bad("token_utf8"))?
+                        .into(),
+                    access_token: std::str::from_utf8(access)
+                        .map_err(|_| bad("access_token_utf8"))?
                         .into(),
                     cm,
                 };

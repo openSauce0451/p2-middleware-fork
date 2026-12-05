@@ -5,6 +5,7 @@ use p2_bridge_core::{
     lobby_advertisement::AdvertisePlatform,
     lobby_diagnostics::{SearchDistance, SearchPlatform},
     ps3_tunnel::{self, TunnelConfig},
+    sync_core::CloudSyncPolicy,
     udp_relay::{self, UdpRelayConfig},
 };
 use serde_json::json;
@@ -26,6 +27,13 @@ fn serve(args: &[String]) -> io::Result<()> {
     let mut bind = "127.0.0.1:27017".parse::<SocketAddr>().unwrap();
     let mut peer = Ipv4Addr::LOCALHOST;
     let mut native_cm = false;
+    // SINGLE cloud-console flag: --sync-engine. The former granular flags
+    // (--cloud-sync/--cloud-synth/--cloud-busy-stub/--cloud-appinfo/
+    // --cloud-upload-broker/--cloud-ok-empty/--cloud-harvest/
+    // --cloud-mint-850) are retired — the sync engine's own policy defaults
+    // (sync_state::CloudSyncPolicy::engine_preset) now select the proven
+    // combination. A GUI toggle can drive this one flag later.
+    let mut sync_engine = false;
     let mut seconds = 600u64;
     let mut sessions = 3;
     let mut search_platform = SearchPlatform::default();
@@ -43,6 +51,7 @@ fn serve(args: &[String]) -> io::Result<()> {
     let mut tunnel_peer: Option<SocketAddr> = None;
     let mut tunnel_key: Option<String> = None;
     let mut advertised_port: Option<u16> = None;
+    let mut tunnel_mode: Option<p2_bridge_core::ps3_tunnel::TunnelMode> = None;
     let mut tunnel_stun_advertise: Option<SocketAddr> = None;
     let mut tunnel_stun_relay = true;
     for pair in args.chunks(2) {
@@ -106,6 +115,19 @@ fn serve(args: &[String]) -> io::Result<()> {
             "--tunnel-wire" => tunnel_wire = Some(pair[1].parse().map_err(|_| bad("tunnel_wire"))?),
             "--tunnel-peer" => tunnel_peer = Some(pair[1].parse().map_err(|_| bad("tunnel_peer"))?),
             "--tunnel-key" => tunnel_key = Some(pair[1].to_string()),
+            "--tunnel-mode" => {
+                // REV 10: explicit deployment topology. console-internet is
+                // the legacy default; console-lan dials the peer over the
+                // local network; pc-internet bridges two PCs over the
+                // Internet (wildcard alias binds, widened source rule).
+                tunnel_mode = Some(match pair[1].as_str() {
+                    "console-internet" => p2_bridge_core::ps3_tunnel::TunnelMode::ConsoleInternet,
+                    "console-lan" => p2_bridge_core::ps3_tunnel::TunnelMode::ConsoleLan,
+                    "pc-internet" => p2_bridge_core::ps3_tunnel::TunnelMode::PcInternet,
+                    _ => return Err(bad("tunnel_mode")),
+                });
+            }
+            "--sync-engine" => sync_engine = pair[1].parse().map_err(|_| bad("sync_engine"))?,
             _ => return Err(bad("unknown_option")),
         }
     }
@@ -122,6 +144,11 @@ fn serve(args: &[String]) -> io::Result<()> {
         .iter()
         .all(|present| *present == tunnel_enabled)
     {
+        return Err(bad("tunnel_config_partial"));
+    }
+    // REV 10: --tunnel-mode alone is meaningless (and a likely typo) when
+    // the tunnel itself is disabled — fail loudly like the other partial sets.
+    if tunnel_mode.is_some() && !tunnel_enabled {
         return Err(bad("tunnel_config_partial"));
     }
     let private = |ip: Ipv4Addr| ip.is_private() || ip.is_loopback();
@@ -155,6 +182,16 @@ fn serve(args: &[String]) -> io::Result<()> {
             || p.ip().is_loopback()
             || p.ip().is_unspecified()
             || !p.is_ipv4()
+            // REV 10: private peers are LEGAL in console-lan mode — the peer
+            // is the other middleware on the same local network. Every other
+            // mode keeps the public-endpoint requirement (a private peer on
+            // the internet path is a copy-paste error from the LAN settings,
+            // never a working tunnel). Loopback stays rejected everywhere.
+            || matches!(p.ip(),
+                        std::net::IpAddr::V4(ip)
+                            if ip.is_private()
+                                && tunnel_mode
+                                    != Some(p2_bridge_core::ps3_tunnel::TunnelMode::ConsoleLan))
             || matches!(p.ip(),
                         std::net::IpAddr::V4(ip) if p2_bridge_core::legacy_cm::LEGACY_CM.contains(&ip))
         })
@@ -252,6 +289,9 @@ fn serve(args: &[String]) -> io::Result<()> {
             catch_all_port: Some(27051),
             advertised_port,
             stun_advertise: tunnel_stun_advertise,
+            mode: tunnel_mode,
+            auth_stage: p2_bridge_core::ps3_tunnel::AuthStage::Preshared,
+            rekey_hook: None,
         };
         let spawned = ps3_tunnel::Ps3Tunnel::spawn(config);
         key.zeroize();
@@ -284,6 +324,11 @@ fn serve(args: &[String]) -> io::Result<()> {
         "listening",
         json!({"bind":bind.to_string(),"peer":peer.to_string(),"seconds":seconds,"sessions":sessions,"central_service":false,"search_platform":search_platform.name(),"search_distance":search_distance.name(),"advertise_platform":advertise_platform.name(),"udp_relay":native_cm,"tunnel":tunnel_enabled}),
     );
+    if sync_engine {
+        // The sync engine booted through sync_core (startup/coordination
+        // module): the UFS listener plus the boot event.
+        p2_bridge_core::sync_core::boot(Duration::from_secs(seconds));
+    }
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut count = 0;
     let mut rejected = 0;
@@ -308,6 +353,31 @@ fn serve(args: &[String]) -> io::Result<()> {
                         search_platform,
                         search_distance,
                         advertise_platform,
+                        cloud: CloudSyncPolicy {
+                            // Single-flag preset: everything the proven
+                            // capture path needs. Empty-manifest guard and
+                            // synth stay on (armor); the upload broker +
+                            // harvest are ON — the sync engine is expected
+                            // to transfer saves both ways.
+                            armed: sync_engine,
+                            empty_manifest_guard: true,
+                            synthesize_on_silence: true,
+                            busy_stub: false,
+                            appinfo_probe: false,
+                            synth_appinfo: true,
+                            wake_push: true,
+                            upload_probe: false,
+                            upload_broker: sync_engine,
+                            ok_empty_manifest: false,
+                            harvest_upload: false,
+                            mint_session_token: true,
+                        },
+                        #[cfg(target_os = "linux")]
+                        tunnel_net: if tunnel_enabled {
+                            Some((tunnel_ps3.unwrap(), 27051))
+                        } else {
+                            None
+                        },
                     },
                 ) {
                     event(
@@ -419,7 +489,7 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("portal2-gateway directory | probe <CM-IP:port> | authorize --qr <local.svg> <CM-IP:port> | serve [--bind private-IP:port --peer PS3-IP --seconds 600 --sessions 3 (max 86400 / 1000) --search-platform preserve|any --search-distance preserve|worldwide --advertise-platform preserve|default --udp-ports 27017 --udp-upstream <CM-IP:port> --tunnel-ps3 <REMOTE-PS3-IP> --tunnel-port <REMOTE-PS3-PORT> --tunnel-wire <OWN-PORT> --tunnel-peer <PUBLIC-IP:PORT> --tunnel-key <BASE64> [--tunnel-band FIRST-LAST]] [--tunnel-stun-advertise IP:PORT]\nAuthorize stdout contains credentials: connect it directly to serve stdin over a local pipe or SSH. Tunnel flags are all-or-nothing.");
+            eprintln!("portal2-gateway directory | probe <CM-IP:port> | authorize --qr <local.svg> <CM-IP:port> | serve [--bind private-IP:port --peer PS3-IP --seconds 600 --sessions 3 (max 86400 / 1000) --search-platform preserve|any --search-distance preserve|worldwide --advertise-platform preserve|default --sync-engine true|false --udp-ports 27017 --udp-upstream <CM-IP:port> --tunnel-ps3 <REMOTE-PS3-IP> --tunnel-port <REMOTE-PS3-PORT> --tunnel-wire <OWN-PORT> --tunnel-peer <PUBLIC-IP:PORT> --tunnel-key <BASE64> [--tunnel-band FIRST-LAST] [--tunnel-mode console-internet|console-lan|pc-internet]] [--tunnel-stun-advertise IP:PORT]\nAuthorize stdout contains credentials: connect it directly to serve stdin over a local pipe or SSH. Tunnel flags are all-or-nothing.");
             Err(bad("usage"))
         }
     }

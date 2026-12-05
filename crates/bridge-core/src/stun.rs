@@ -25,6 +25,22 @@ pub const ATTR_LIFETIME: u16 = 0x000D;
 /// RFC 5389 magic cookie.
 pub const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
+/// Locate a STUN attribute: returns (offset of attribute header, total
+/// length including the 4-byte header). Attributes start at byte 20 and
+/// are padded to 4-byte boundaries.
+pub(crate) fn stun_attr(data: &[u8], want: u16) -> Option<(usize, usize)> {
+    if data.len() < 20 { return None; }
+    let mut off = 20;
+    while off + 4 <= data.len() {
+        let at = u16::from_be_bytes([data[off], data[off + 1]]);
+        let alen = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
+        if off + 4 + alen > data.len() { return None; }
+        if at == want { return Some((off, 4 + alen)); }
+        off += 4 + ((alen + 3) & !3);
+    }
+    None
+}
+
 fn push_attr(m: &mut Vec<u8>, ty: u16, val: &[u8]) {
     m.extend_from_slice(&ty.to_be_bytes());
     m.extend_from_slice(&(val.len() as u16).to_be_bytes());
@@ -128,30 +144,39 @@ pub fn stun_classify(buf: &[u8]) -> StunKind {
     }
 }
 
-/// Wrapper preserving the old call sites: advertises the requester's own
-/// tuple (legacy behaviour). Prefer `send_stun_response_advertised`.
-pub fn send_stun_response(socket: &UdpSocket, from: SocketAddr, req: &[u8]) -> io::Result<()> {
-    send_stun_response_advertised(socket, from, req, from)
-}
-
-/// Binding Success Response advertising `advertise` (typically the
-/// middleware's announced public endpoint) instead of the raw observed
-/// tuple. `from` is still the reply destination.
+/// Reflect the Binding Request back to `from` on `socket`, advertising
+/// `advertise` as the mapped address. This is the ONLY entry point the
+/// tunnel workers call; it owns the socket + destination that the
+/// builder deliberately doesn't.
 pub fn send_stun_response_advertised(
     socket: &UdpSocket,
     from: SocketAddr,
     req: &[u8],
     advertise: SocketAddr,
-) -> io::Result<()> {
+) -> io::Result<Vec<u8>> {
+    let resp = build_stun_response(req, advertise)?;
+    socket.send_to(&resp, from)?;
+    Ok(resp)
+}
+
+/// Build a Binding Success Response (0x0101) advertising `advertise`.
+/// Pure builder: no socket, no destination, no signing — the
+/// middleware answers with plain reflection only.
+fn build_stun_response(
+    req: &[u8],
+    advertise: SocketAddr,
+) -> io::Result<Vec<u8>> {
     let rfc5389 = req[4..8] == STUN_MAGIC_COOKIE;
-    let mut resp: Vec<u8> = Vec::with_capacity(44);
+    let mut resp: Vec<u8> = Vec::with_capacity(56);
 
     resp.extend_from_slice(&0x0101u16.to_be_bytes());
     resp.extend_from_slice(&0u16.to_be_bytes());
     if rfc5389 {
         resp.extend_from_slice(&STUN_MAGIC_COOKIE);
+        resp.extend_from_slice(&req[4..20]);
+    } else {
+        resp.extend_from_slice(&req[4..20]);   // classic 16-byte txid
     }
-    resp.extend_from_slice(&req[8..20]);
 
     let (attr_type, xor): (u16, bool) = if rfc5389 {
         (ATTR_XOR_MAPPED, true)
@@ -162,19 +187,13 @@ pub fn send_stun_response_advertised(
     resp.extend_from_slice(&8u16.to_be_bytes());
     resp.push(0);
     resp.push(0x01);
-
-    // The ADVERTISED endpoint's port, not from.port().
     let port = advertise.port();
-    let mapped_port = if xor { port ^ 0x2112 } else { port };
-    resp.extend_from_slice(&mapped_port.to_be_bytes());
-
+    resp.extend_from_slice(&(if xor { port ^ 0x2112 } else { port }).to_be_bytes());
     match advertise.ip() {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
             if xor {
-                for i in 0..4 {
-                    resp.push(o[i] ^ STUN_MAGIC_COOKIE[i]);
-                }
+                for i in 0..4 { resp.push(o[i] ^ STUN_MAGIC_COOKIE[i]); }
             } else {
                 resp.extend_from_slice(&o);
             }
@@ -185,7 +204,5 @@ pub fn send_stun_response_advertised(
     let attr_bytes = resp.len() - 20;
     resp[2] = (attr_bytes >> 8) as u8;
     resp[3] = attr_bytes as u8;
-
-    socket.send_to(&resp, from)?;
-    Ok(())
+    Ok(resp)   // never signed by the middleware
 }

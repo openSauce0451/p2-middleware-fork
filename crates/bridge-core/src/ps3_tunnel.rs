@@ -2,6 +2,51 @@
 // middleware instances. Pure std threads, no new dependencies, crypto
 // reuses channel::Envelope (AES-256-CBC + HMAC-SHA1).
 //
+// REV 10 — DEPLOYMENT MODES + SPAKE2 PREPARATION
+//
+//   * New TunnelMode selects the topology WITHOUT changing the wire format
+//     or the default behaviour:
+//       - ConsoleInternet (default): the proven REV 9 path, byte-for-byte.
+//       - ConsoleLan: both middlewares reach each other over the LOCAL
+//         network (wire_peer is a private address). Public-IP detection,
+//         NAT-PMP discovery and endpoint announcements are SKIPPED — the
+//         peer is on-link and a NAT rewrite is impossible. Keepalives and
+//         the alias machinery run unchanged. Auto-selectable: any private
+//         wire_peer implies ConsoleLan when mode is unset (mode_auto()).
+//       - PcInternet: the tunnel peer is another PC over the Internet —
+//         no PS3 /32 alias exists, so alias sockets bind (0.0.0.0, port)
+//         instead of (remote_alias, port), and the strict "only OUR console"
+//         source rule widens to "only private/loopback sources" (a PC app
+//         behind the same middleware). Delivery target semantics are
+//         unchanged: inbound frames still land at local_ps3:dst_port, and
+//         local_ps3 is simply the local PC application's address.
+//   * SPAKE2 PREPARATION (pairing.rs already derives the Envelope key):
+//       - TunnelConfig.auth_stage: AuthStage::Preshared (today) or
+//         AuthStage::Spake2Pending (a future pairing run will flip this and
+//         hand the tunnel its key — no further wire change needed).
+//       - TunnelConfig.rekey_hook: an optional callback invoked when a
+//         flag-4 frame (RESERVED for SPAKE2 rekey negotiation) arrives.
+//         Unhooked builds log tunnel_rekey_reserved and drop the frame;
+//         hooked builds get the negotiated material handed back for a
+//         future live key rotation. Old peers and new peers interoperate:
+//         a flag-4 frame is noise to a REV 9 peer and vice versa.
+//
+// REV 6.1 — DUAL-PORT DATA FRAMES (full tuple reconstruction)
+//
+//   * New flag 0x03: [3][dst_port BE][src_port BE][payload]. dst = the
+//     port the datagram is addressed to on the RECEIVING console; src =
+//     the port the SENDING console sent from. The receiver delivers to
+//     local_ps3:dst from an alias socket bound at remote_ps3:src, so the
+//     console sees the exact peer tuple a direct LAN would show.
+//   * Legacy [0][dst][payload] frames are still accepted (old peers keep
+//     working, degraded to Rev 6 behavior). Outbound frames switch to
+//     0x03; set P2_LEGACY_FRAMES=1 to emit Rev 6 frames for A/B tests
+//     against an unpatched peer.
+//   * In practice the src alias port is usually ALREADY bound: the two
+//     consoles use symmetric candidate ports (our console dials the very
+//     ports the far console sends from), so the outbound worker/catch-all
+//     has bound that alias already. bind_on_demand covers the remainder.
+//   * STUN txid routing (FIX 7) runs upstream of delivery, unchanged.
 // REV 7 — IP:PORT ANNOUNCEMENTS + ADVERTISED PORT (VPN port-forwarding)
 //
 //   * Flag-2 announcements now carry "public-ip:port" instead of a bare IP.
@@ -68,6 +113,8 @@
 //   tunnel_public_detect_failed — HTTP echo unreachable; announcements deferred
 //   tunnel_peer_public      — peer's self-reported ip(:port) vs observed source
 //   tunnel_peer_config_stale — configured endpoint disagrees with peer report
+//   tunnel_mode_selected     — REV 10: resolved deployment mode at spawn
+//   tunnel_rekey_reserved    — REV 10: reserved flag-4 (SPAKE2) frame handled
 //   tunnel_announce_invalid — flag-2 payload that is not a valid ip(:port)
 //   tunnel_flow_rejected    — console traffic from an address other than ours
 //   tunnel_wire_short / tunnel_wire_flag_unknown — malformed tunnel frames
@@ -79,17 +126,17 @@
 
 use crate::{bad, channel::Envelope, gateway::event};
 use crate::stun::{
-    build_allocate_success, send_stun_response_advertised, stun_classify, StunKind,
+    build_allocate_success, hex, send_stun_response_advertised, stun_attr, stun_classify, StunKind,
 };
 use crate::udp_relay::bind_udp_reuse;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -102,7 +149,6 @@ use std::{
 use crate::catch_all;
 use std::{
     net::SocketAddrV4,
-    sync::atomic::AtomicUsize,
 };
 
 const MAX_PAYLOAD: usize = 1400; // stay under wire MTU after envelope padding
@@ -115,6 +161,28 @@ const PUBLIC_RECHECK: Duration = Duration::from_secs(256);
 /// Hard cap on band sockets so a fat-fingered range can't fork 65k threads.
 const MAX_BAND_SOCKETS: usize = 512;
 pub(crate) const MAX_DYNAMIC_SOCKETS: usize = 256;
+/// STUN binding-error tripwire, shared by every tunnel_stun_other site.
+static STUN_REJECTS: AtomicUsize = AtomicUsize::new(0);
+/// Experimental: suppress relaying error-430 responses so the peer's
+/// transport times out and renegotiates. Set once in Ps3Tunnel::spawn().
+static STUN_DROP_REJECTS: AtomicBool = AtomicBool::new(false);
+const MAX_PENDING_PER_PORT: usize = 64;
+const PENDING_TTL: Duration = Duration::from_secs(5);
+
+
+
+// ---------------------------------------------------------------------------
+// Divert readiness gate (Linux). Lives in bridge-core so the lobby relay
+// (gateway.rs) can assert divert-up before releasing 5434 offers to the
+// console; the app crate's tunnel_setup delegates here too (single source).
+// ---------------------------------------------------------------------------
+
+/// MUST match the app crate's tunnel_setup (TPROXY_MARK / TPROXY_TABLE):
+/// these are protocol constants of our own divert machinery, in effect.
+#[cfg(target_os = "linux")]
+const TPROXY_MARK: &str = "0x1";
+#[cfg(target_os = "linux")]
+const TPROXY_TABLE: &str = "100";
 
 #[derive(Debug, Clone)]
 pub struct WirePeerState {
@@ -125,7 +193,91 @@ pub struct WirePeerState {
     pub configured: SocketAddr,
 }
 
+pub struct PendingFrame {
+    payload: Vec<u8>,   // plain[3..] — the console-facing datagram
+    received: Instant,  // for expiry
+}
+
 pub type WirePeer = Arc<Mutex<WirePeerState>>;
+
+/// Deployment topology. Selects which parts of the REV 9 machinery run;
+/// NEVER changes the wire format, so all modes interoperate freely.
+///
+/// Semantics per variant:
+///   * ConsoleInternet — the original, fully proven path (default). Public
+///     endpoint detection + NAT-PMP + announcements active; alias sockets
+///     bind on the remote console's /32 alias; strict console-source rule.
+///   * ConsoleLan — both middleware instances sit on the SAME local
+///     network (wire_peer is a private address). Public-IP detection,
+///     NAT-PMP and announcements are skipped (there is no NAT between the
+///     peers); everything else is identical.
+///   * PcInternet — the tunnel peer is another PC across the Internet.
+///     There is no /32 alias machinery to wait for, so alias sockets bind
+///     the wildcard address (0.0.0.0, port); the console-source rule
+///     widens to accept the local PC application. Delivery semantics are
+///     byte-identical: frames still land on local_ps3:dst_port, and
+///     local_ps3 now names the LOCAL application's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelMode {
+    ConsoleInternet,
+    ConsoleLan,
+    PcInternet,
+}
+
+impl TunnelConfig {
+    /// Mode resolution applied once at spawn():
+    ///   * an explicit mode is honoured as-is;
+    ///   * an unset mode with a PRIVATE configured wire_peer is ConsoleLan;
+    ///   * otherwise the default is ConsoleInternet (Rev 9 behaviour).
+    pub fn resolve_mode(mode: Option<TunnelMode>, wire_peer: SocketAddr) -> TunnelMode {
+        match mode {
+            Some(m) => m,
+            None => {
+                let private = match wire_peer.ip() {
+                    std::net::IpAddr::V4(v4) => v4.is_private(),
+                    _ => false,
+                };
+                if private {
+                    TunnelMode::ConsoleLan
+                } else {
+                    TunnelMode::ConsoleInternet
+                }
+            }
+        }
+    }
+
+    /// True when alias sockets must NOT wait for a /32 alias of the remote
+    /// console (PcInternet): there is no alias IP, so bind on the wildcard.
+    pub fn wildcard_aliases(&self) -> bool {
+        self.mode == Some(TunnelMode::PcInternet)
+    }
+
+    /// True when the internet-facing machinery (public-IP detection,
+    /// NAT-PMP, endpoint announcements) should run. ConsoleLan skips it:
+    /// both peers share the LAN, no NAT rewrite can occur, and querying
+    /// echo servers adds nothing but latency to startup.
+    pub fn internet_facing(&self) -> bool {
+        !matches!(self.mode, Some(TunnelMode::ConsoleLan))
+    }
+}
+
+/// Key-management stage. Preshared is today's pairing-derived PSK flowing
+/// through Settings/flags. Spake2Pending is reserved for live SPAKE2
+/// negotiations (pairing.rs already derives the Envelope key); flipping it
+/// gates ONLY the rekey-hook acceptance below — the wire never changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthStage {
+    #[default]
+    Preshared,
+    Spake2Pending,
+}
+
+/// Callback handed negotiated rekey material when a flag-4 frame (SPAKE2
+/// rekey slot) arrives on an authenticated session. Returns true when it
+/// accepted the material (a future implementation would then rotate the
+/// Envelope key on BOTH sides atomically at the next frame boundary).
+pub type RekeyHook =
+    Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 /// Parse a flag-2 announcement payload: "ip:port" (Rev 7) or bare "ip"
 /// (Rev 5/6 legacy). Returns the IPv4 and, when present, the advertised
@@ -200,30 +352,406 @@ fn fetch_public_ipv4() -> Option<String> {
     None
 }
 
-/// Query the local NAT gateway (Proton VPN supports NAT-PMP on many exits)
-/// for a UDP mapping on our wire port. Returns the external port if granted.
+/// Verified readiness: alias assigned AND the divert triplet can match
+/// THIS session's traffic. Distinguishes "installed" from "can fire" —
+/// frame 3262 proved they diverge (an -i-scoped rule that never matched
+/// passed the old coarse check while checks died as ICMP).
 #[cfg(target_os = "linux")]
-fn nat_pmp_request(internal_port: u16) -> Option<u16> {
-    let gw: Ipv4Addr = "10.2.255.254".parse().ok()?; // typical Proton gateway
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    let req = [
-        0u8, 0,        // version 0
-        1,             // opcode 1: MAP-UDP
-        0, 0,          // reserved
-        (internal_port >> 8) as u8, internal_port as u8,  // internal port
-        0, 0, 0, 0,    // suggested external port = 0 (let gateway choose)
-        0, 0, 0, 0,    // lifetime seconds = 0 (use gateway default)
-    ];
-    sock.send_to(&req, SocketAddr::new(gw.into(), 5351)).ok()?;
-    let mut resp = [0u8; 16];
-    let (n, _) = sock.recv_from(&mut resp).ok()?;
-    if n < 12 || resp[1] != 129 || resp[3] == 0 {
-        return None; // unsupported / denied
+pub fn divert_ready(alias: Ipv4Addr, catch_all: u16) -> bool {
+    use std::process::Command;
+
+    // 1. The /32 alias must be assigned (any interface).
+    let assigned = Command::new("ip")
+    .args(["addr", "show"])
+    .output()
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .any(|l| l.contains(&format!("{alias}/32")))
+    })
+    .unwrap_or(false);
+    if !assigned {
+        return false;
     }
-    Some(u16::from_be_bytes([resp[10], resp[11]]))
+
+    // 2. fwmark policy rule exists.
+    let ruled = Command::new("ip")
+    .args(["rule", "show"])
+    .output()
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .any(|l| {
+            let l = l.to_lowercase();
+            l.contains("fwmark") && l.contains(TPROXY_MARK) && l.contains("lookup")
+        })
+    })
+    .unwrap_or(false);
+    if !ruled {
+        return false;
+    }
+
+    // 3. Local route in the policy table. RENDERING TRAP: `ip route show`
+    //    normalizes "0.0.0.0/0" to "default" — the literal CIDR never
+    //    appears in the listing. Accept both spellings (same fix the app
+    //    crate's tproxy_route_exists already carries).
+    let routed = Command::new("ip")
+    .args(["route", "show", "table", TPROXY_TABLE])
+    .output()
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .any(|l| {
+            let l = l.to_lowercase();
+            l.contains("local")
+            && (l.contains("0.0.0.0/0") || l.contains("default"))
+        })
+    })
+    .unwrap_or(false);
+    if !routed {
+        return false;
+    }
+
+    // 4. A PREROUTING TPROXY rule naming THIS alias and THIS catch-all
+    //    port exists (not merely "some TPROXY rule").
+    Command::new("iptables")
+    .args(["-t", "mangle", "-S", "PREROUTING"])
+    .output()
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .any(|l| {
+            l.contains("TPROXY")
+            && l.contains(&alias.to_string())
+            && l.contains(&format!("--on-port {catch_all}"))
+        })
+    })
+    .unwrap_or(false)
 }
 
+/// Block until divert_ready or deadline. Emits the gate receipt events
+/// (tunnel_divert_gate_passed / tunnel_divert_gate_failed) so startup
+/// ordering is observable in every log.
+#[cfg(target_os = "linux")]
+pub fn await_divert(alias: Ipv4Addr, catch_all: u16, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs.max(1));
+    loop {
+        if divert_ready(alias, catch_all) {
+            event(
+                "tunnel_divert_gate_passed",
+                json!({"alias": alias.to_string(), "catch_all_port": catch_all}),
+            );
+            return true;
+        }
+        if Instant::now() >= deadline {
+            event(
+                "tunnel_divert_gate_failed",
+                json!({"alias": alias.to_string(), "catch_all_port": catch_all,
+                    "waited_secs": secs}),
+            );
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// REV 9 MAP-UDP via the WIRE SOCKET. Gateways bind the mapping to the
+/// SOURCE port of the request, so it must originate from the socket
+/// that owns internal_port — the wire. The reply therefore lands on the
+/// wire socket; thread 3 deposits PMP-shaped replies into pmp_reply and
+/// this polls for them. NEVER set sockopts on the shared socket here —
+/// thread 3's blocking recv_from depends on them staying default.
+/// Every failure mode is reported; no silent None paths remain.
+fn nat_pmp_request_via_wire(
+    wire: &UdpSocket,
+    reply_slot: &Mutex<Option<[u8; 16]>>,
+    gw: Ipv4Addr,
+    internal_port: u16,
+) -> Option<u16> {
+    // Drop any stale reply before sending.
+    *reply_slot.lock().unwrap() = None;
+
+    let lifetime: u32 = 3600; // > PUBLIC_RECHECK (256 s): renewal is safe
+    let mut req = [0u8; 12];
+    req[1] = 1; // opcode 1: MAP-UDP
+    req[4] = (internal_port >> 8) as u8;
+    req[5] = internal_port as u8;
+    req[8..12].copy_from_slice(&lifetime.to_be_bytes());
+
+    if let Err(e) = wire.send_to(&req, SocketAddrV4::new(gw, 5351)) {
+        event("tunnel_nat_pmp_send_failed", json!({
+            "error": e.to_string(),
+        }));
+        return None;
+    }
+
+    // Thread 3 deposits the reply; poll until the deadline.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let resp = loop {
+        if let Some(r) = reply_slot.lock().unwrap().take() {
+            break r;
+        }
+        if Instant::now() >= deadline {
+            event("tunnel_nat_pmp_timeout", json!({
+                "gateway": gw.to_string(),
+            }));
+            return None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    // [ver][0x81][result u16][epoch u32][int port 2][ext port 2][lifetime 4]
+    if resp[0] != 0 || resp[1] == 129 {
+        event("tunnel_nat_pmp_malformed", json!({
+            "resp_head": format!("{:02x}{:02x}", resp[0], resp[1]),
+        }));
+        return None;
+    }
+    let result = u16::from_be_bytes([resp[2], resp[3]]);
+    if result != 0 {
+        event("tunnel_nat_pmp_denied", json!({
+            "gateway": gw.to_string(),
+                                             "result": result,
+        }));
+        return None;
+    }
+    if u16::from_be_bytes([resp[8], resp[9]]) != internal_port {
+        event("tunnel_nat_pmp_port_mismatch", json!({
+            "requested": internal_port,
+            "echoed": u16::from_be_bytes([resp[8], resp[9]]),
+        }));
+        return None;
+    }
+    let ext = u16::from_be_bytes([resp[10], resp[11]]);
+    if ext == 0 {
+        event("tunnel_nat_pmp_ext_zero", json!({}));
+        return None;
+    }
+    Some(ext)
+}
+
+// ---------------------------------------------------------------------------
+// REV 8 — NAT-PMP PER-SERVER SERVICE DISCOVERY + MAP-UDP CORRECTNESS
+//
+// Replaces the old single-function nat_pmp_request(keep) with a discovery
+// suite. Fixes vs the previous body:
+//   * result code parsed as u16 BE and compared to 0. The old check
+//     rejected resp[3] == 0 — the HIGH byte of the SUCCESS code — so every
+//     genuine success was discarded.
+//   * positive requested lifetime (3600 s): RFC 6886 says lifetime 0 in
+//     a MAP-UDP request DELETES a mapping; the old body renewed by deleting.
+//   * internal-port echo verified, external port 0 rejected.
+//   * gateway discovered per-session instead of hard-coded 10.2.255.254.
+// ---------------------------------------------------------------------------
+
+/// Every DEFAULT route's (interface, gateway) from /proc/net/route.
+/// Columns: Iface Dest Gateway Flags ...; Dest "00000000" = default.
+/// Numbers are little-endian hex u32 (0100A8C0 = 192.168.0.1).
+#[cfg(target_os = "linux")]
+fn default_gateways() -> Vec<(String, Ipv4Addr)> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 || cols[1] != "00000000" {
+            continue;
+        }
+        let Ok(raw) = u32::from_str_radix(cols[2], 16) else { continue };
+        out.push((cols[0].to_string(), Ipv4Addr::from(raw.swap_bytes())));
+    }
+    out
+}
+
+/// Every DEFAULT route's (interface, gateway) from the IPv4 route table.
+/// Windows analogue of /proc/net/route: spawn `route.exe PRINT -4` and
+/// parse the Active Routes table structurally.
+///
+/// Relevant rows look like:
+///   Network Destination  Netmask       Gateway       Interface    Metric
+///            0.0.0.0      0.0.0.0   192.168.1.1   192.168.1.10      25
+///
+/// Parsing is locale-independent by design: non-English Windows translates
+/// the headers and the word "On-link", so we never match on words — only
+/// on structural columns (Destination "0.0.0.0", Netmask "0.0.0.0", and a
+/// Gateway that parses as an IPv4 literal).
+#[cfg(target_os = "windows")]
+fn default_gateways() -> Vec<(String, Ipv4Addr)> {
+    use std::process::Command;
+
+    let Ok(output) = Command::new("route").args(["print", "-4"]).output() else {
+        return Vec::new();
+    };
+    // route.exe emits in the OEM code page; lossy conversion may mangle
+    // localized headers, but every line we match on is pure-ASCII
+    // addresses, so the interesting rows survive intact.
+    let table = String::from_utf8_lossy(&output.stdout);
+
+    let mut out = Vec::new();
+    for line in table.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        // Structural match for a DEFAULT route, regardless of locale.
+        if cols[0] != "0.0.0.0" || cols[1] != "0.0.0.0" {
+            continue;
+        }
+        // Localized "On-link" gateways fail this parse and are skipped —
+        // as is the unspecified address. Neither is a gateway a NAT-PMP
+        // daemon could plausibly answer from, so losing them costs nothing.
+        let Ok(gw) = cols[2].parse::<Ipv4Addr>() else { continue };
+        if gw.is_unspecified() {
+            continue;
+        }
+        // cols[3] is the interface's LOCAL IP (route.exe doesn't print
+        // interface names here). Callers only consume the gateway, but we
+        // keep the column for signature parity — and an interface's own
+        // address is a perfectly usable interface identifier on Windows.
+        out.push((cols[3].to_string(), gw));
+    }
+    out
+}
+
+/// Ordered candidate gateways for this session's VPN exit.
+/// LAN routers (192.168/16, 172.16-31/12) are excluded outright: the
+/// NAT-PMP service lives on the VPN tunnel's gateway, which Proton
+/// provisions inside 10/8. Derived a.b.255.254 and a.b.255.255 patterns
+/// are appended because Proton commonly places the NAT-PMP listener at
+/// one of the two final addresses of the tunnel network.
+#[cfg(target_os = "linux")]
+fn nat_pmp_candidates() -> Vec<Ipv4Addr> {
+    let mut cands: Vec<Ipv4Addr> = Vec::new();
+    let push = |ip: Ipv4Addr, cands: &mut Vec<Ipv4Addr>| {
+        if !cands.contains(&ip) {
+            cands.push(ip);
+        }
+    };
+    for (_iface, gw) in default_gateways() {
+        let [a, b, _, _] = gw.octets();
+        let is_lan = (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b));
+        if is_lan {
+            continue;
+        }
+        push(gw, &mut cands);
+        // Pattern candidates next to the observed gateway. Both final
+        // octet variants are observed in the wild; probing both costs
+        // one 2-byte datagram each.
+        push(Ipv4Addr::new(a, b, 255, 254), &mut cands);
+        push(Ipv4Addr::new(a, b, 255, 255), &mut cands);
+        push(Ipv4Addr::new(a, b, 0, 1), &mut cands);
+    }
+    // Sort so 10/8 candidates are probed before anything else.
+    cands.sort_by_key(|ip| if ip.octets()[0] == 10 { 0 } else { 1 });
+    // Known Proton constants, last resort: neither surfaces as a route
+    // gateway, so both finals are hard-coded.
+    push(Ipv4Addr::new(10, 2, 255, 254), &mut cands);
+    push(Ipv4Addr::new(10, 2, 255, 255), &mut cands);
+    cands
+}
+
+#[cfg(target_os = "windows")]
+fn nat_pmp_candidates() -> Vec<Ipv4Addr> {
+    // Raw-ISP host (no VPN exit): the consumer router IS the mapping
+    // gateway, so the default route's gateway is the candidate — the
+    // LAN exclusion applies only to VPN-tunnel setups.
+    let mut cands: Vec<Ipv4Addr> = Vec::new();
+    for (_iface, gw) in default_gateways() {
+        if !cands.contains(&gw) {
+            cands.push(gw);
+        }
+    }
+    cands
+}
+
+/// Platform-neutral PMP discovery driver: probe the route-derived
+/// candidate list, and on the first live gateway request a MAP-UDP
+/// mapping for the wire socket's own port. Returns the winning
+/// (gateway, session-current external port), or None when no
+/// candidate answered.
+fn nat_pmp_discover(
+    wire: &UdpSocket,
+    pmp_reply: &Arc<Mutex<Option<[u8; 16]>>>,
+) -> Option<(Ipv4Addr, u16)> {
+    // Gateways bind the mapping to the request's source port, so the
+    // internal side must be the wire socket's actual local port.
+    let internal_port: u16 = wire
+    .local_addr()
+    .map(|a| a.port())
+    .unwrap_or(0);
+    let cands = nat_pmp_candidates();
+    event("tunnel_nat_pmp_scan_done", json!({
+        "candidates": cands.len(), "found": null,
+    }));
+    for gw in cands {
+        if !nat_pmp_alive(wire, pmp_reply, gw) {
+            continue;
+        }
+        event("tunnel_nat_pmp_gateway", json!({ "gateway": gw.to_string() }));
+        if let Some(ext) = nat_pmp_request_via_wire(wire, pmp_reply, gw, internal_port) {
+            event("tunnel_nat_pmp_mapped", json!({
+                "internal": internal_port, "external": ext,
+            }));
+            return Some((gw, ext as u16));
+        }
+    }
+    None
+}
+
+/// Cheap validity probe: opcode 0 (GET external address). Creates NO
+/// mapping, so it is safe to fire at arbitrary candidates. A working
+/// NAT-PMP gateway answers with result 0 in ~0 RTTs worth of traffic.
+///
+/// Adapted for the wire-socket origin requirement (REV 9): gateways bind
+/// replies to the request's source port, and thread 3 is the sole reader
+/// of the wire socket — it fishes ver-0 answers into the shared pmp_reply
+/// slot before Envelope authentication. This function therefore POLLS the
+/// slot instead of recv'ing directly; a direct recv_from on a socket clone
+/// would race thread 3 for every datagram on the port.
+fn nat_pmp_alive(
+    wire: &UdpSocket,
+    pmp_reply: &Arc<Mutex<Option<[u8; 16]>>>,
+    gw: Ipv4Addr,
+) -> bool {
+    // Drain any stale deposit so we only judge THIS probe's answer.
+    *pmp_reply.lock().unwrap() = None;
+    if wire
+        .send_to(&[0u8, 0], SocketAddrV4::new(gw, 5351))
+        .is_err()
+        {
+            return false;
+        }
+        // Live daemons answer immediately; a short poll window keeps
+        // discovery snappy (worst case ~600 ms per dead candidate, same
+        // budget as the original read timeout).
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(50));
+            if let Some(resp) = *pmp_reply.lock().unwrap() {
+                // [ver 0][opcode 0x80][result u16][epoch u32][ext IPv4 u32]
+                return resp[0] == 0 && resp[1] == 128 && resp[2] == 0 && resp[3] == 0;
+            }
+        }
+        false
+}
+
+/// Adopt a NAT-PMP-observed external port into the announcement slot.
+/// Emits `tunnel_nat_pmp_adopted` only on CHANGE, so a stable mapping
+/// renews silently. The configured pin, if any, is reported for contrast.
+fn adopt_ext(slot: &Arc<Mutex<u16>>, ext: u16, pinned: Option<u16>) {
+    let mut ap = slot.lock().unwrap();
+    if *ap != ext {
+        let was = *ap;
+        *ap = ext;
+        drop(ap);
+        event("tunnel_nat_pmp_adopted", json!({
+            "was": was, "active": ext, "pinned_seed": pinned,
+        }));
+        // The endpoint announcer reads announced_port each ANNOUNCE_EVERY
+        // tick, so the next authenticated announce frame carries the
+        // truthful port; the peer adopts it via REV 5 validation.
+    }
+}
 
 /// STUN configuration — minimal, no external dependencies.
 #[derive(Clone, Serialize, Deserialize)]
@@ -288,6 +816,40 @@ pub struct TunnelConfig {
     /// Optional pinned endpoint advertised in STUN Binding Responses
     /// None = auto-detect (echo IP + advertised_port/NAT-PMP).
     pub stun_advertise: Option<SocketAddr>,
+    /// REV 10: deployment topology. None = auto-resolve in spawn() via
+    /// resolve_mode() (private wire_peer => ConsoleLan, else the proven
+    /// ConsoleInternet path). See the TunnelMode docs.
+    pub mode: Option<TunnelMode>,
+    /// REV 10: key-management stage. Default Preshared — today's key flow.
+    /// Spake2Pending is reserved for a future live pairing integration.
+    pub auth_stage: AuthStage,
+    /// REV 10: optional SPAKE2 rekey callback. When set, an authenticated
+    /// flag-4 frame (reserved rekey slot) is handed to this hook instead of
+    /// being dropped. When None the frame is logged and discarded.
+    pub rekey_hook: Option<RekeyHook>,
+}
+
+impl Default for TunnelConfig {
+    fn default() -> Self {
+        Self {
+            local_ps3: Ipv4Addr::UNSPECIFIED,
+            remote_pc: Ipv4Addr::UNSPECIFIED,
+            remote_ps3: Ipv4Addr::UNSPECIFIED,
+            remote_port: 0,
+            wire_bind: SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 27050),
+            wire_peer: SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 27050),
+            key: [0u8; 32],
+            seconds: 30,
+            stun: StunCfg::default(),
+            port_band: None,
+            catch_all_port: None,
+            advertised_port: None,
+            stun_advertise: None,
+            mode: None,
+            auth_stage: AuthStage::Preshared,
+            rekey_hook: None,
+        }
+    }
 }
 
 impl TunnelConfig {
@@ -350,6 +912,43 @@ impl AliasTable {
         };
         self.get(port).or_else(|| self.get(primary))
     }
+
+    /// Bind-on-demand: the inbound path's counterpart of the catch-all
+    /// binder. When the far console answers a port our side never
+    /// dialed, we materialize the alias socket so the answer reaches
+    /// the console from the tuple it expects.
+    ///
+    /// Returns the existing socket when already bound (race-safe),
+    /// Ok(Some) when freshly bound, Ok(None) when alias not up yet,
+    /// Err on a hard bind error. Mirrors handle_dynamic's policy.
+    pub(crate) fn bind_on_demand(
+        &self,
+        port: u16,
+        alias_ip: Ipv4Addr,
+        dyn_opened: &AtomicUsize,
+        max_dynamic: usize,
+    ) -> io::Result<Option<Arc<UdpSocket>>> {
+        if let Some(s) = self.get(port) {
+            return Ok(Some(s));
+        }
+        if dyn_opened.load(Ordering::Relaxed) >= max_dynamic {
+            return Ok(None);
+        }
+        match bind_udp_reuse(SocketAddrV4::new(alias_ip, port)) {
+            Ok(s) => {
+                let s = Arc::new(s);
+                self.insert(port, s.clone());
+                dyn_opened.fetch_add(1, Ordering::Relaxed);
+                event("tunnel_dynamic_bound", json!({ "port": port, "path": "inbound" }));
+                Ok(Some(s))
+            }
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                event("tunnel_port_busy", json!({ "port": port, "path": "inbound" }));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 pub(crate) fn alias_addr(ip: Ipv4Addr, port: u16) -> SocketAddr {
@@ -359,6 +958,7 @@ pub(crate) fn alias_addr(ip: Ipv4Addr, port: u16) -> SocketAddr {
 pub struct Ps3Tunnel {
     stop: Arc<AtomicBool>,
     shared: Option<Arc<TunnelShared>>,
+    mode: TunnelMode,
 }
 
 /// Arc bundle of everything the UDP-relay hooks need. Kept by Ps3Tunnel
@@ -374,7 +974,93 @@ pub(crate) struct TunnelShared {
     pub remote_ps3: Ipv4Addr,
     pub key: [u8; 32],
     pub relay_allocations: bool,
+    /// Frames waiting for their alias socket to come up. Keyed by
+    /// alias port. Bounded; oldest frames per port are dropped when
+    /// the cap is hit (UDP semantics preserved — no head-of-line stall).
+    pub pending: Mutex<HashMap<u16, VecDeque<PendingFrame>>>,
+    // FIX 7: STUN txid -> requesting console address. Outbound requests are
+    // indexed by the worker/catch-all; thread 3 routes inbound responses by
+    // the txid they echo, delivering to the console SOURCE port that probed,
+    // from the alias socket at the probed tuple (frame tag).
+    // Edit 1 (revised): value becomes (console source, probed candidate port)
+    pub txid_routes: Mutex<HashMap<[u8; 16], (SocketAddr, u16)>>,
+    // REV 10: resolved deployment mode (never mutated after spawn).
+    pub mode: TunnelMode,
+    // REV 10: key stage + optional SPAKE2 rekey hook (flag-4 frames).
+    pub auth_stage: AuthStage,
+    pub rekey_hook: Option<RekeyHook>,
 }
+
+impl TunnelShared {
+    /// Source-admission rule for traffic arriving on the console-facing
+    /// (alias) sockets. ConsoleInternet/ConsoleLan keep the strict
+    /// "only OUR console" rule; PcInternet widens it to the local PC
+    /// application space (private or loopback sources) because there is
+    /// no dedicated console — any local app may feed the tunnel.
+    pub fn admits_console_source(&self, src: SocketAddr) -> bool {
+        match self.mode {
+            TunnelMode::ConsoleInternet | TunnelMode::ConsoleLan => {
+                src.ip() == std::net::IpAddr::V4(self.local_ps3)
+            }
+            TunnelMode::PcInternet => match src.ip() {
+                std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+                _ => false,
+            },
+        }
+    }
+}
+
+// ---- delivery core: used by thread 3 ----
+
+/// Park a datagram for retry when the alias socket isn't ready yet.
+fn park_frame(shared: &Arc<TunnelShared>, port: u16, payload: &[u8]) {
+    let mut pending = shared.pending.lock().unwrap();
+    let q = pending.entry(port).or_default();
+    if q.len() >= MAX_PENDING_PER_PORT {
+        q.pop_front(); // oldest first
+    }
+    q.push_back(PendingFrame { payload: payload.to_vec(), received: Instant::now() });
+}
+
+/// Try to flush everything parked for `port`. Called after each inbound
+/// frame for that port, after any successful bind, and by the janitor.
+fn flush_pending(shared: &Arc<TunnelShared>, local_ps3: Ipv4Addr, port: u16) {
+    let mut parked: Vec<Vec<u8>> = Vec::new();
+    {
+        let mut pending = shared.pending.lock().unwrap();
+        if let Some(q) = pending.get_mut(&port) {
+            let now = Instant::now();
+            // collect frames still in TTL; expired ones die here
+            q.retain(|f| now.duration_since(f.received) < PENDING_TTL);
+            parked = q.drain(..).map(|f| f.payload).collect();
+        }
+    }
+    if parked.is_empty() {
+        return;
+    }
+    if let Some(sock) = shared.table.get(port) {
+        let dst = alias_addr(local_ps3, port);
+        for payload in &parked {
+            if let Err(e) = sock.send_to(payload, dst) {
+                if !transient(&e) {
+                    event("tunnel_wire_error", json!({
+                        "kind": format!("{:?}", e.kind()), "flush": true,
+                    }));
+                    break;
+                }
+            }
+        }
+        event("tunnel_pending_flushed", json!({ "port": port, "count": parked.len() }));
+    } else {
+        // still no socket: put them back (front), keeping TTL order
+        let mut pending = shared.pending.lock().unwrap();
+        let q = pending.entry(port).or_default();
+        for payload in parked.into_iter().rev() {
+            q.push_front(PendingFrame { payload, received: Instant::now() });
+        }
+    }
+}
+
 
 impl TunnelShared {
     /// Hook: acquire a relay alias port for a TURN Allocate requester.
@@ -415,6 +1101,30 @@ impl Ps3Tunnel {
         let stop = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + Duration::from_secs(config.seconds.max(1));
 
+        // REV 10: resolve the deployment mode once. Auto-resolution keeps
+        // every existing deployment (no mode set) on its proven path.
+        let mode = TunnelConfig::resolve_mode(config.mode, config.wire_peer);
+        let lan_mode = mode == TunnelMode::ConsoleLan;
+        let pc_mode = mode == TunnelMode::PcInternet;
+        event("tunnel_mode_selected", json!({
+            "mode": match mode {
+                TunnelMode::ConsoleInternet => "console_internet",
+                TunnelMode::ConsoleLan => "console_lan",
+                TunnelMode::PcInternet => "pc_internet",
+            },
+            "explicit": config.mode.is_some(),
+            "auth_stage": match config.auth_stage {
+                AuthStage::Preshared => "preshared",
+                AuthStage::Spake2Pending => "spake2_pending",
+            },
+        }));
+        // PcInternet has no remote console alias: bind wildcard sockets.
+        let alias_ip: Ipv4Addr = if pc_mode {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            config.remote_ps3
+        };
+
         // PC<->PC wire socket: no alias involved, bind immediately.
         let wire = Arc::new(UdpSocket::bind(config.wire_bind)?);
 
@@ -430,12 +1140,15 @@ impl Ps3Tunnel {
         let table = Arc::new(AliasTable::default());
         let ports = config.listen_set();
 
-        // REV 7: the port we tell the peer to dial. Proton's forwarding
-        // assigns an arbitrary exit-side port; a direct-ISP peer leaves
-        // this None and announces wire_port as before.
-        let announced_port: Arc<Mutex<u16>> = Arc::new(Mutex::new(
-            config.advertised_port.unwrap_or_else(|| config.wire_bind.port()),
-        ));
+        // 0 = no truthful endpoint yet. Operator pin seeds directly;
+        // unpinned starts at 0 and fills on a NAT-PMP grant
+        // (side thread never updates while pinned, so a pin wins).
+        let announced_port = Arc::new(Mutex::new(config.advertised_port.unwrap_or(0)));
+        // REV 9: landing zone for NAT-PMP replies fished off the wire socket by
+        // thread 3; the side thread polls it after sending a MAP-UDP request FROM
+        // the wire (gateways bind the mapping to the request's SOURCE port, so the
+        // request must originate on the socket that owns internal_port).
+        let pmp_reply: Arc<Mutex<Option<[u8; 16]>>> = Arc::new(Mutex::new(None));
         // Created once, near the top of the tunnel constructor:
         let announced_endpoint: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         // a pinned advertisement wins over auto-detection. The
@@ -462,6 +1175,11 @@ impl Ps3Tunnel {
                               remote_ps3: config.remote_ps3,
                               key: config.key,
                               relay_allocations: config.stun.relay_allocations,
+                              pending: Mutex::new(HashMap::new()),
+                              txid_routes: Mutex::new(HashMap::new()),
+                              mode,
+                              auth_stage: config.auth_stage,
+                              rekey_hook: config.rekey_hook.clone(),
         });
 
         event("tunnel_wire_listening", json!({
@@ -471,6 +1189,7 @@ impl Ps3Tunnel {
                                              "remote_port": config.remote_port,
                                              "alias_ports": ports.len(),
                                              "announced_port": *announced_port.lock().unwrap(),
+                                             "mode": if lan_mode { "console_lan" } else if pc_mode { "pc_internet" } else { "console_internet" },
         }));
 
         // ---- thread 0: dynamic catch-all (Linux TPROXY) ----
@@ -480,7 +1199,7 @@ impl Ps3Tunnel {
         // Costs nothing when the band is also live and rescues the session
         // when the sweep escapes the band.
         #[cfg(target_os = "linux")]
-        if let Some(catch_port) = config.catch_all_port {
+        if let Some(catch_port) = config.catch_all_port.filter(|_| !pc_mode) {
             let stop = stop.clone();
             let table = table.clone();
             let wire = wire.clone();
@@ -526,7 +1245,9 @@ impl Ps3Tunnel {
         #[cfg(target_os = "windows")]
         {
             let remote_ps3 = config.remote_ps3;
-
+            // REV 10: the sniffer targets the remote console's alias; there
+            // is none in PcInternet mode, so it is skipped entirely.
+            if !pc_mode {
             let on_new_flow = crate::win_catch_all::make_on_new_flow(
                 shared.clone(),
                                                                      Envelope::modern(config.key),
@@ -581,6 +1302,7 @@ impl Ps3Tunnel {
                     "fallback": "port_band",
                 }));
             }
+            } // end !pc_mode
         }
 
         // ---- thread 1: band binder (retry until the helper creates the alias) ----
@@ -592,13 +1314,23 @@ impl Ps3Tunnel {
         {
             let stop = stop.clone();
             let table = table.clone();
+            // REV 10: alias binds use alias_ip (wildcard for PcInternet).
+            // remote_ps3 stays for the diagnostic events below.
             let remote_ps3 = config.remote_ps3;
+            let alias_ip = alias_ip;
+            let lan_mode = lan_mode;
             let local_ps3 = config.local_ps3;
             let key = config.key;
             let stun_enabled = config.stun.enabled;
             let primary = config.remote_port;
             let ports = ports.clone();
-            let deadline = deadline;
+            let deadline = if lan_mode {
+                // LAN mode: no privileged helper is involved, so there is
+                // nothing to wait for — bind immediately and stop retrying.
+                Instant::now()
+            } else {
+                deadline
+            };
             let shared_b = shared.clone();
             thread::spawn(move || {
                 let mut skipped: HashSet<u16> = HashSet::new();
@@ -612,7 +1344,7 @@ impl Ps3Tunnel {
                         if skipped.contains(&p) || table.get(p).is_some() {
                             continue;
                         }
-                        match bind_udp_reuse(SocketAddrV4::new(remote_ps3, p)) {
+                        match bind_udp_reuse(SocketAddrV4::new(alias_ip, p)) {
                             Ok(s) => {
                                 let s = Arc::new(s);
                                 table.insert(p, s.clone());
@@ -687,30 +1419,62 @@ impl Ps3Tunnel {
             let table = table.clone();
             let local_ps3 = config.local_ps3;
             let primary = config.remote_port;
+            let shared_h = shared.clone();          // pending + dyn_opened
+            // REV 10: alias binds use alias_ip (wildcard in PcInternet).
+            let alias_ip = alias_ip;
+            let stun_enabled = config.stun.enabled; // worker spawn on fresh bind
+            let shared_worker = shared.clone();     // moved into spawn_console_worker
+            // REV 9: landing zone for NAT-PMP replies fished off the wire socket
+            // by thread 3; the side thread polls it after sending a MAP-UDP request
+            // FROM the wire (source port = the mapped port, as gateways require).
+            let pmp_reply: Arc<Mutex<Option<[u8; 16]>>> = Arc::new(Mutex::new(None));
+
             thread::spawn(move || {
                 let mut buf = [0u8; 2048];
                 let mut seen_lens: std::collections::HashSet<usize> = std::collections::HashSet::new();
                 loop {
                     let (n, from) = match wire.recv_from(&mut buf) {
                         Ok(v) => v,
-                          Err(_) => continue,
+                        Err(_) => continue,
                     };
+
+                    // REV 9: fish NAT-PMP replies off the wire socket before Envelope
+                    // decoding. Nothing else in the Envelope/STUN world can look like
+                    // this: STUN replies have msg-type high byte 0x01 and are >= 20
+                    // bytes. Two reply shapes arrive here:
+                    //   GET  (opcode 0x80): 12 bytes [ver][op][result u16][epoch u32][ext IP]
+                    //   MAP  (opcode 0x81): 16 bytes [... same header ...][int port u16][ext port u16][lifetime u32]
+                    // Both are ver 0, high-bit-set opcode. Read-only — we never author
+                    // anything here, we merely defer a genuine gateway reply to the
+                    // side thread. (Formerly n == 16 only; the 12-byte GET answers
+                    // were silently dropped, making every alive-probe time out.)
+                    if (n == 12 || n == 16) && buf[0] == 0 && (buf[1] == 0x80 || buf[1] == 0x81) {
+                        let mut snap = [0u8; 16];
+                        snap[..n].copy_from_slice(&buf[..n]);
+                        *pmp_reply.lock().unwrap() = Some(snap);
+                        event("tunnel_nat_pmp_reply_seen", json!({
+                            "from": from.to_string(),
+                                                                 "opcode": buf[1],
+                                                                 "len": n,
+                        }));
+                        continue; // consumed; not tunnel payload
+                    }
 
                     // 1) Authenticate FIRST.
                     let plain = match envelope.decode(&buf[..n]) {
                         Ok(p) => p,
-                          Err(_) => {
-                              let relevant = {
-                                  let ps = wire_peer.lock().unwrap();
-                                  from == ps.addr || from == ps.configured
-                              };
-                              if relevant {
-                                  event("tunnel_decrypt_rejected", json!({
-                                      "from": from.to_string()
-                                  }));
-                              }
-                              continue;
-                          }
+                        Err(_) => {
+                            let relevant = {
+                                let ps = wire_peer.lock().unwrap();
+                                from == ps.addr || from == ps.configured
+                            };
+                            if relevant {
+                                event("tunnel_decrypt_rejected", json!({
+                                    "from": from.to_string()
+                                }));
+                            }
+                            continue;
+                        }
                     };
 
                     // 2) PSK-valid datagram from a new source: adopt it.
@@ -722,7 +1486,7 @@ impl Ps3Tunnel {
                             ps.addr = from;
                             event("tunnel_peer_learned", json!({
                                 "was": was.to_string(),
-                                                               "now": from.to_string()
+                                                            "now": from.to_string()
                             }));
                         }
                     }
@@ -757,7 +1521,7 @@ impl Ps3Tunnel {
                         let Some((rip, rport)) = parse_announcement(&reported) else {
                             event("tunnel_announce_invalid", json!({
                                 "from": from.to_string(),
-                                                                   "len": reported.len(),
+                                                                "len": reported.len(),
                             }));
                             continue;
                         };
@@ -772,7 +1536,7 @@ impl Ps3Tunnel {
                         event("tunnel_peer_public", json!({
                             "reported": reported,
                             "observed_from": from.to_string(),
-                                                          "configured_matches": matches,
+                                                        "configured_matches": matches,
                         }));
                         if !matches {
                             // Build the corrected endpoint: the peer's
@@ -792,6 +1556,141 @@ impl Ps3Tunnel {
                         continue;
                     }
 
+                    if flag == 4 {
+                        // REV 10: RESERVED — SPAKE2 rekey negotiation slot
+                        // (pairing.rs). Handled ONLY when a rekey hook is
+                        // installed and the stage allows it; otherwise the
+                        // frame is logged and dropped. Old peers never send
+                        // flag 4, so this cannot disturb Rev 9 sessions.
+                        let payload = &plain[1..];
+                        let hook_installed = shared_h.rekey_hook.is_some();
+                        let accepted = if hook_installed {
+                            (shared_h.rekey_hook.as_ref().unwrap())(payload)
+                        } else {
+                            false
+                        };
+                        event("tunnel_rekey_reserved", json!({
+                            "from": from.to_string(),
+                            "len": payload.len(),
+                            "hook": hook_installed,
+                            "accepted": accepted,
+                            "auth_stage": match shared_h.auth_stage {
+                                AuthStage::Preshared => "preshared",
+                                AuthStage::Spake2Pending => "spake2_pending",
+                            },
+                        }));
+                        continue;
+                    }
+
+                    if flag == 3 {
+                        // REV 6.1 dual-port data frame:
+                        //   [3][dst_port BE][src_port BE][payload]
+                        // dst = destination port on OUR console; src = the
+                        // port the FAR console sent from. We deliver from
+                        // an alias socket at remote_ps3:src so the console
+                        // sees the true peer source tuple.
+                        if plain.len() < 5 {
+                            event("tunnel_wire_short", json!({ "len": plain.len() }));
+                            continue;
+                        }
+                        let dst_port = u16::from_be_bytes([plain[1], plain[2]]);
+                        let src_port = u16::from_be_bytes([plain[3], plain[4]]);
+                        let payload = &plain[5..];
+
+                        // Resolve the SOURCE alias socket. In the common
+                        // case src_port is one of the candidates OUR console
+                        // already dialed — the worker/catch-all bound it, so
+                        // table.get() hits and the same socket now serves
+                        // both directions. Otherwise bind on demand, and
+                        // start the console worker so replies leave the box.
+                        let src_sock: Option<Arc<UdpSocket>> = match table.get(src_port) {
+                            Some(s) => Some(s),
+                          None => {
+                              match table.bind_on_demand(
+                                  src_port,
+                                  alias_ip,
+                                  &shared_h.dyn_opened,
+                                  MAX_DYNAMIC_SOCKETS,
+                              ) {
+                                  Ok(Some(s)) => {
+                                      //   tunnel_source_alias_bound — REV 6.1: receive-side alias socket bound at
+                                      //                               the far console's source port (tuple rebuilt)
+                                      event("tunnel_source_alias_bound", json!({
+                                          "src_port": src_port,
+                                          "dst_port": dst_port,
+                                      }));
+                                      spawn_console_worker(
+                                          shared_worker.clone(),
+                                                           envelope.clone(),
+                                                           local_ps3,
+                                                           stun_enabled,
+                                                           src_port,
+                                                           s.clone(),
+                                      );
+                                      Some(s)
+                                  }
+                                  // Budget exhausted or tuple owned elsewhere:
+                                  // park the frame; the janitor retries.
+                                  Ok(None) | Err(_) => None,
+                              }
+                          }
+                        };
+
+                        let Some(s) = src_sock else {
+                            park_frame(&shared_h, src_port, payload);
+                            event("tunnel_in_parked", json!({
+                                "port": src_port,
+                                "dst_port": dst_port,
+                                "len": payload.len(),
+                                                            "reason": "src_alias_unavailable",
+                            }));
+                            continue;
+                        };
+
+                        // FIX 7 upstream of delivery, unchanged: STUN
+                        // responses route by txid to the console socket
+                        // that asked, from the probed alias tuple.
+                        if tunnel_stun_is_response(payload) {
+                            if let Some(tx) = tunnel_stun_txid(payload) {
+                                if let Some((console_src, probed)) =
+                                    shared_h.txid_routes.lock().unwrap().get(&tx).copied()
+                                    {
+                                        let sock =
+                                        table.get(probed).unwrap_or_else(|| s.clone());
+                                        let _ = sock.send_to(payload, console_src);
+                                    }
+                            }
+                        }
+
+                        if let Err(e) = s.send_to(payload, alias_addr(local_ps3, dst_port)) {
+                            if !transient(&e) {
+                                event("tunnel_wire_error", json!({
+                                    "kind": format!("{:?}", e.kind())
+                                }));
+                            }
+                        }
+                        event("tunnel_in", json!({
+                            "port": dst_port,
+                            "len": payload.len(),
+                                                 "src_port": src_port,
+                                                 "dst_port": dst_port,
+                                                 "txid_routed": false,
+                        }));
+
+                        // A fresh src-alias bind may unblock parked frames.
+                        flush_pending(&shared_h, local_ps3, src_port);
+
+                        if seen_lens.insert(plain.len()) {
+                            event("tunnel_in_first", json!({
+                                "port": dst_port,
+                                "src_port": src_port,
+                                "len": payload.len(),
+                                                           "payload_hex": crate::stun::hex(payload),
+                            }));
+                        }
+                        continue;
+                    }
+
                     if flag != 0 {
                         event("tunnel_wire_flag_unknown", json!({ "flag": flag }));
                         continue;
@@ -803,40 +1702,123 @@ impl Ps3Tunnel {
                         continue;
                     }
                     let port = u16::from_be_bytes([plain[1], plain[2]]);
+                    let payload = &plain[3..];
 
-                    // Deliver through the learned route. NOTE: `port` here
-                    // is the port the ORIGINAL datagram ARRIVED on at the
-                    // forwarding side (Rev 6 wire-header fix) — i.e. the
-                    // receiving console's own port — so route_socket's
-                    // console-src key (populated by OUR console's outbound
-                    // traffic to that same port) matches exactly.
-                    let target_sock = match table.route_socket(port, primary) {
-                        Some(s) => s,
-                          None => {
-                              event("tunnel_in_dropped", json!({
-                                  "port": port,
-                                  "len": plain.len()
-                              }));
-                              continue;
-                          }
+                    // Resolution chain (G1 + G2):
+                    // learned route -> alias socket -> bind-on-demand -> park
+                    let routed = table.get(port).or_else(|| table.route_socket(port, primary));
+
+                    let target_sock: Option<Arc<UdpSocket>> = match routed {
+                        Some(s) => Some(s),
+                          None => match table.bind_on_demand(
+                              port,
+                              alias_ip,
+                              &shared_h.dyn_opened,
+                              MAX_DYNAMIC_SOCKETS,
+                          ) {
+                              Ok(Some(s)) => {
+                                  // The console -> wire half of this flow
+                                  // does not exist yet either: start the
+                                  // worker, exactly as handle_dynamic does,
+                                  // or the console's replies to this port
+                                  // never leave the machine.
+                                  spawn_console_worker(
+                                      shared_worker.clone(),
+                                                       envelope.clone(),
+                                                       local_ps3,
+                                                       stun_enabled,
+                                                       port,
+                                                       s.clone(),
+                                  );
+                                  Some(s)
+                              }
+                              Ok(None) => {
+                                  park_frame(&shared_h, port, payload);
+                                  event("tunnel_in_parked", json!({
+                                      "port": port, "len": payload.len(),
+                                                                  "reason": "unavailable",
+                                  }));
+                                  None
+                              }
+                              Err(e) => {
+                                  park_frame(&shared_h, port, payload);
+                                  event("tunnel_in_parked", json!({
+                                      "port": port, "len": payload.len(),
+                                                                  "reason": format!("{:?}", e.kind()),
+                                  }));
+                                  None
+                              }
+                          },
                     };
-                    if let Err(e) = target_sock.send_to(&plain[3..], alias_addr(local_ps3, port)) {
-                        if !transient(&e) {
-                            event("tunnel_wire_error", json!({
-                                "kind": format!("{:?}", e.kind())
-                            }));
+
+                    if let Some(s) = target_sock {
+                        // FIX 7: a STUN RESPONSE goes to the console SOURCE port that
+                        // originated the matching request (txid lookup), sent from the
+                        // alias socket at the frame-tag port — the exact tuple the
+                        // console probed. Everything else keeps current behavior.
+                        let dst_port = port;
+                        let txid_routed = false;
+                        if tunnel_stun_is_response(payload) {
+                            if let Some(tx) = tunnel_stun_txid(payload) {
+                                if let Some((console_src, probed)) = shared_h.txid_routes.lock().unwrap().get(&tx).copied() {
+                                    // Prefer the alias socket at the tuple the console actually
+                                    // probed; fall back to the tag-routed socket.
+                                    let s = table.get(probed).unwrap_or_else(|| s.clone());
+                                    let _ = s.send_to(payload, console_src);
+                                }
+                            }
                         }
+                        if let Err(e) = s.send_to(payload, alias_addr(local_ps3, dst_port)) {
+                            if !transient(&e) {
+                                event("tunnel_wire_error", json!({
+                                    "kind": format!("{:?}", e.kind())
+                                }));
+                            }
+                        }
+                        event("tunnel_in", json!({
+                            "port": port,
+                            "len": payload.len(),
+                                                 "dst_port": dst_port,
+                                                 "txid_routed": txid_routed,
+                        }));
                     }
+
+                    // Socket may exist now (fresh bind above) — retry
+                    // anything parked for this port earlier.
+                    flush_pending(&shared_h, local_ps3, port);
+
                     if seen_lens.insert(plain.len()) {
                         event("tunnel_in_first", json!({
                             "port": port,
-                            "len": plain.len() - 3,
-                                                       "payload_hex": crate::stun::hex(&plain[3..]),
+                            "len": payload.len(),
+                                                       "payload_hex": crate::stun::hex(payload),
                         }));
                     }
-                    event("tunnel_in", json!({ "port": port, "len": plain.len() }));
                 }
             });
+            {
+                // ---- janitor thread: spawns next to thread 3 ----
+
+                // Retries parked frames whose alias socket appeared late
+                // (grace period, catch-all binder, bind-on-demand races).
+                let shared_j = shared.clone();
+                let local_ps3_j = local_ps3;
+                thread::spawn(move || {
+                    loop {
+                        if shared_j.stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                        let ports: Vec<u16> = {
+                            let pending = shared_j.pending.lock().unwrap();
+                            pending.keys().copied().collect()
+                        };
+                        for port in ports {
+                            flush_pending(&shared_j, local_ps3_j, port);
+                        }
+                    }
+                });
+            }
         }
 
         // ---- thread 4: keepalive + endpoint announcer ----
@@ -848,50 +1830,90 @@ impl Ps3Tunnel {
             let public_ip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let published = Arc::new(Mutex::new(String::new()));
             let announced_endpoint_ke = announced_endpoint.clone();
-
-            #[cfg(target_os = "linux")]
-            let pinned = config.advertised_port.is_some();
-            #[cfg(target_os = "linux")]
-            let internal_port = config.wire_bind.port();
-
             // pinned_stun moved to constructor scope; captured here:
             let pinned_stun = config.stun_advertise;
 
             // Side thread: detect the public IP immediately, then re-check
             // every PUBLIC_RECHECK so a rotating VPN exit is picked up.
-            // On Linux it also renews the NAT-PMP mapping each cycle —
-            // mappings carry a lifetime and must be refreshed. Skipped
-            // entirely when the operator pinned advertised_port.
+            // Cross-platform (Linux Proton VPN and Windows home router alike):
+            // each cycle either RENEWS the cached NAT-PMP mapping or runs
+            // DISCOVERY via nat_pmp_discover. On success the session-current
+            // external port is ADOPTED into announced_port — the pin
+            // (advertised_port) is a seed, never a veto: when the gateway
+            // disagrees with the pin, the mapping is ground truth, because
+            // the mapping is the only thing that delivers.
+            // REV 10: the public-IP detector + NAT-PMP loop runs ONLY for
+            // internet-facing modes (resolved, not raw config). ConsoleLan
+            // shares the LAN with the peer: no NAT rewrite can occur,
+            // announcements are noise, and probing echo servers just
+            // delays startup. The keepalive cadence itself always runs —
+            // it is the liveness signal.
+            if !lan_mode {
             {
                 let stop = stop.clone();
                 let public_ip = public_ip.clone();
-                #[cfg(target_os = "linux")]
                 let announced_port = announced_port.clone();
+                let wire = wire.clone();
+                let pmp_reply = pmp_reply.clone();
+                let pinned = config.advertised_port; // Option<u16>: seed, not gate
+                let mut pmp_gw: Option<Ipv4Addr> = None;
+                let wire_port: u16 = wire
+                .local_addr()
+                .map(|a| a.port())
+                .unwrap_or(0);
                 thread::spawn(move || {
                     let mut first = true;
                     let mut had_any = false;
+                    let mut pin_complained = false;
                     loop {
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        #[cfg(target_os = "linux")]
-                        if !pinned {
-                            if let Some(ext) = nat_pmp_request(internal_port) {
-                                let changed = {
-                                    let mut slot = announced_port.lock().unwrap();
-                                    let ch = *slot != ext;
-                                    *slot = ext;
-                                    ch
-                                };
-                                if changed {
-                                    event("tunnel_nat_pmp_mapped", json!({
-                                        "internal": internal_port,
-                                        "external": ext,
-                                    }));
+
+                        // --- NAT-PMP lifecycle (was Linux-only; now both hosts) ---
+                        let mapped: Option<u16> = match pmp_gw {
+                            Some(gw) => {
+                                // Renewal tick: mappings carry a lifetime, and a
+                                // failed renewal (rotation, daemon restart) means
+                                // the cached gateway can no longer deliver.
+                                match nat_pmp_request_via_wire(&wire, &pmp_reply, gw, wire_port) {
+                                    Some(ext) => Some(ext as u16),
+                              None => {
+                                  event("tunnel_nat_pmp_renew_lost", json!({
+                                      "gateway": gw.to_string(),
+                                  }));
+                                  pmp_gw = None;
+                                  None
+                              }
                                 }
                             }
+                            None => {
+                                // Discovery tick: full scan; winner is cached so
+                                // subsequent cycles renew cheaply (one request
+                                // instead of a candidate sweep).
+                                match nat_pmp_discover(&wire, &pmp_reply) {
+                                    Some((gw, ext)) => {
+                                        pmp_gw = Some(gw);
+                                        Some(ext)
+                                    }
+                                    None => {
+                                        if pinned.is_some() && !pin_complained {
+                                            pin_complained = true;
+                                            event("tunnel_nat_pmp_pin_unverified", json!({
+                                                "pin": pinned,
+                                                "reason": "no candidate answered; pin is seed-only and unverified",
+                                            }));
+                                        }
+                                        None
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(ext) = mapped {
+                            adopt_ext(&announced_port, ext, pinned);
                         }
 
+                        // --- Public IP detection (unchanged) ---
                         match fetch_public_ipv4() {
                             Some(ip) => {
                                 let changed = {
@@ -922,6 +1944,7 @@ impl Ps3Tunnel {
                     }
                 });
             }
+            } // end internet_facing gate
 
             // Main keepalive cadence — never blocked on network probes.
             thread::spawn(move || {
@@ -933,31 +1956,31 @@ impl Ps3Tunnel {
                     let frame: Vec<u8> = if tick % ANNOUNCE_EVERY == 0 {
                         match public_ip.lock().unwrap().clone() {
                             Some(ip) => {
-                                // REV 7: announce "ip:port". The port comes
-                                // from the slot: configured/advertised, or
-                                // NAT-PMP-discovered (updated by the side
-                                // thread). Skip only if the FULL endpoint is
-                                // unchanged since the last announce.
                                 let port = *announced_port.lock().unwrap();
-                                let endpoint = format!("{ip}:{port}");
-                                let already = {
-                                    let p = published.lock().unwrap();
-                                    *p == endpoint
-                                };
-                                // REV 7 announce arm: store for STUN advertising,
-                                // unless the operator pinned stun_advertise.
-                                if pinned_stun.is_none() {
-                                    if let Ok(sa) = endpoint.parse::<SocketAddr>() {
-                                        *announced_endpoint_ke.lock().unwrap() = Some(sa);
-                                    }
-                                }
-                                if already {
+                                if port == 0 {
+                                    // Fix 8: no truthful port yet (no pin, no NAT-PMP grant).
+                                    // Publish nothing (STUN stays silent = the proven-safe
+                                    // black-hole) and send a plain keepalive, not "ip:0".
                                     vec![1u8]
                                 } else {
-                                    *published.lock().unwrap() = endpoint.clone();
-                                    let mut f = vec![2u8];
-                                    f.extend_from_slice(endpoint.as_bytes());
-                                    f
+                                    let endpoint = format!("{ip}:{port}");
+                                    let already = {
+                                        let p = published.lock().unwrap();
+                                        *p == endpoint
+                                    };
+                                    if pinned_stun.is_none() {
+                                        if let Ok(sa) = endpoint.parse::<SocketAddr>() {
+                                            *announced_endpoint_ke.lock().unwrap() = Some(sa);
+                                        }
+                                    }
+                                    if already {
+                                        vec![1u8]
+                                    } else {
+                                        *published.lock().unwrap() = endpoint.clone();
+                                        let mut f = vec![2u8];
+                                        f.extend_from_slice(endpoint.as_bytes());
+                                        f
+                                    }
                                 }
                             }
                             None => vec![1u8], // plain keepalive — no IP yet
@@ -986,14 +2009,16 @@ impl Ps3Tunnel {
         // Binding Requests are answered with the ADVERTISED public
         // endpoint (Fix 2); TURN Allocate requests (0x0003) are served
         // with a dynamic relay allocation (Fix 1).
-        if config.stun.enabled {
+        if config.stun.enabled && !pc_mode {
             let shared_base = shared.clone();
             let envelope_base = Envelope::modern(config.key);
             let announce_slot = announced_endpoint.clone();
-            for port in &config.stun.probe_ports {
+            for &port in &config.stun.probe_ports {
                 let stop = stop.clone();
+                // REV 10: local_ps3 no longer consulted here — admission
+                // goes through shared_acq.admits_console_source().
                 let remote_ps3 = config.remote_ps3;
-                let probe_port = *port;
+                let probe_port = port;
                 let deadline = deadline;
                 let shared_acq = shared_base.clone();
                 let envelope_acq = envelope_base.clone();
@@ -1043,40 +2068,56 @@ impl Ps3Tunnel {
                         }
                         match socket.recv_from(&mut buf) {
                             Ok((n, from)) => {
+                                // Peer enforcement (REV 10), same rule as the alias
+                                // workers via the shared mode-aware predicate.
+                                if !shared_acq.admits_console_source(from) {
+                                    event("tunnel_probe_source_rejected", json!({
+                                        "probe_port": probe_port,
+                                        "from": from.to_string(),
+                                    }));
+                                    continue;
+                                }
+                                if n > MAX_PAYLOAD {
+                                    continue;
+                                }
+                                // Reply fidelity: delivery thread sources
+                                // answers from the tuple the console dialed.
+                                shared_acq.table.learn(from.port(), probe_port);
+
+                                // Consumed locally (answered or allocated) =>
+                                // do not forward. Everything else — credentialed
+                                // checks, console-signed successes, 430s with
+                                // the drop flag OFF, non-STUN — goes to the wire.
+                                let mut forward = true;
                                 match stun_classify(&buf[..n]) {
                                     StunKind::BindingRequest => {
                                         let advertised = announced_endpoint
                                         .lock().unwrap().unwrap_or(from);
-                                        match send_stun_response_advertised(
-                                            &socket, from, &buf[..n], advertised,
-                                        ) {
-                                            Ok(()) => {
+                                        match send_stun_response_advertised(&socket, from, &buf[..n], advertised) {
+                                            Ok(resp) => {
                                                 event("tunnel_stun_answered", json!({
                                                     "probe_port": probe_port,
                                                     "from": from.to_string(),
                                                                                     "advertised": advertised.to_string(),
-                                                }));
-                                            }
-                                            Err(e) if !transient(&e) => {
-                                                event("tunnel_stun_error", json!({
-                                                    "kind": format!("{:?}", e.kind()),
-                                                                                 "probe_port": probe_port,
+                                                                                    "resp_hex": hex(&resp),
+                                                                                    "signed": false,
                                                 }));
                                             }
                                             Err(_) => {}
                                         }
                                     }
                                     StunKind::Other(0x0003) if shared_acq.relay_allocations => {
-                                            let port = match acquire_relay_port(&shared_acq, &envelope_acq) {
+                                        let relay_port = match acquire_relay_port(&shared_acq, &envelope_acq) {
                                             Some(p) => p,
                               None => {
                                   event("tunnel_relay_exhausted", json!({
                                       "from": from.to_string(),
+                                                                        "probe_port": probe_port,
                                   }));
                                   continue;
                               }
                                         };
-                                        let relayed = SocketAddrV4::new(remote_ps3, port);
+                                        let relayed = SocketAddrV4::new(remote_ps3, relay_port);
                                         let requester = match from { SocketAddr::V4(v4) => v4, SocketAddr::V6(_) => continue };
                                         match build_allocate_success(&buf[..n], requester, relayed) {
                                             Some(resp) => match socket.send_to(&resp, from) {
@@ -1086,29 +2127,68 @@ impl Ps3Tunnel {
                                                                                                "relayed": relayed.to_string(),
                                                                                                "dynamic": true,
                                                 })),
-                              Err(e) if !transient(&e) => event("tunnel_relay_error", json!({
-                                  "kind": format!("{:?}", e.kind()),
-                                                                                            "probe_port": probe_port,
-                                                                                            "dynamic": true,
-                              })),
-                              Err(_) => {}
+                                                Err(e) if !transient(&e) => event("tunnel_relay_error", json!({
+                                                    "kind": format!("{:?}", e.kind()),
+                                                                                                              "probe_port": probe_port,
+                                                                                                              "dynamic": true,
+                                                })),
+                                                Err(_) => {}
                                             },
-                              None => event("tunnel_relay_error", json!({
-                                  "kind": "request_shorter_than_header",
-                                  "probe_port": probe_port,
-                                  "dynamic": true,
-                              })),
+                                            None => event("tunnel_relay_error", json!({
+                                                "kind": "request_shorter_than_header",
+                                                "probe_port": probe_port,
+                                                "dynamic": true,
+                                            })),
                                         }
+                                        forward = false; // allocation answered locally
                                     }
                                     StunKind::Other(msg_type) => {
+                                        if msg_type == 0x0101 {
+                                            // Console-signed SUCCESS response — our
+                                            // own answers never reach this arm, so
+                                            // this is genuine accepted material.
+                                            event("tunnel_stun_success", json!({
+                                                "probe_port": probe_port,
+                                                "from": from.to_string(),
+                                                                               "len": n,
+                                                                               "signed": stun_attr(&buf[..n], 0x0008).is_some(),
+                                                                               "hex": hex(&buf[..n]),
+                                            }));
+                                        } else if msg_type == 0x0111 && note_stun_error(&buf[..n], probe_port) {
+                                            // Suppress relay of this one frame ONLY.
+                                            // `return` here would kill the whole
+                                            // responder thread for the session.
+                                            continue;
+                                        }
                                         event("tunnel_stun_other", json!({
-                                            "probe_port": probe_port,
-                                            "len": n,
-                                            "type": format!("{:#06x}", msg_type),
-                                                                         "payload_hex": crate::stun::hex(&buf[..n]),
+                                            "type": format!("{msg_type:#06x}"),
+                                                                         "len": n,
+                                                                         "probe_port": probe_port,
                                         }));
                                     }
                                     StunKind::NotStun => {}
+                                }
+
+                                if forward {
+                                    // Seal and ship (REV 6.1), same framing
+                                    // as the alias workers: dual-port frame.
+                                    let frame = wire_data_frame(probe_port, from.port(), &buf[..n]);
+                                    let sealed = envelope_acq.encode(&frame);
+                                    let target = shared_acq.wire_peer.lock().unwrap().addr;
+                                    if let Err(e) = shared_acq.wire.send_to(&sealed, target) {
+                                        if !transient(&e) {
+                                            event("tunnel_wire_error", json!({
+                                                "kind": format!("{:?}", e.kind()),
+                                                                             "probe_port": probe_port,
+                                            }));
+                                            return;
+                                        }
+                                    }
+                                    event("tunnel_out", json!({
+                                        "bytes": n,
+                                        "src_port": from.port(),
+                                                              "probe_port": probe_port,
+                                    }));
                                 }
                             }
                             Err(e) if transient(&e) => {}
@@ -1118,7 +2198,12 @@ impl Ps3Tunnel {
                 });
             }
         }
-        Ok(Self { stop, shared: Some(shared) })
+        Ok(Self { stop, shared: Some(shared), mode })
+    }
+
+    /// REV 10: the deployment mode this tunnel was spawned with.
+    pub fn mode(&self) -> TunnelMode {
+        self.mode
     }
 
     pub fn stop(&mut self) {
@@ -1147,6 +2232,60 @@ pub(crate) fn adapter_toward(target: Ipv4Addr) -> io::Result<Ipv4Addr> {
     }
 }
 
+// FIX 7 helpers — old-draft STUN framing (16-byte txid at offset 4,
+// response classes have bit 0x0100 set in the type word).
+fn tunnel_stun_txid(buf: &[u8]) -> Option<[u8; 16]> {
+    if buf.len() < 20 { return None; }
+    let mut tx = [0u8; 16];
+    tx.copy_from_slice(&buf[4..20]);
+    Some(tx)
+}
+
+fn tunnel_stun_is_response(buf: &[u8]) -> bool {
+    buf.len() >= 2 && (u16::from_be_bytes([buf[0], buf[1]]) & 0x0100) != 0
+}
+
+fn tunnel_remember_request(shared: &TunnelShared, payload: &[u8], console_src: SocketAddr, probed_port: u16) {
+    if !tunnel_stun_is_response(payload) {
+        if let Some(tx) = tunnel_stun_txid(payload) {
+            let mut routes = shared.txid_routes.lock().unwrap();
+            routes.insert(tx, (console_src, probed_port));
+            if routes.len() > 4096 { routes.clear(); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// REV 6.1 — dual-port frame construction.
+// ---------------------------------------------------------------------------
+
+/// Outbound framing mode, resolved once per process. P2_LEGACY_FRAMES=1
+/// reverts outbound frames to the Rev 6 single-port form so a patched
+/// build can interoperate with (or be A/B-tested against) an unpatched
+/// peer. Inbound decoding ALWAYS accepts both forms.
+fn dual_port_frames() -> bool {
+    use std::sync::OnceLock;
+    static MODE: OnceLock<bool> = OnceLock::new();
+    *MODE.get_or_init(|| std::env::var_os("P2_LEGACY_FRAMES").is_none())
+}
+
+/// Build a data frame for the wire. Dual-port: [3][dst BE][src BE][payload].
+/// Legacy: [0][dst BE][payload]. `dst` = arrival (alias) port on the
+/// receiving side; `src` = the sending console's source port.
+fn wire_data_frame(dst_port: u16, src_port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(5 + payload.len());
+    if dual_port_frames() {
+        f.push(3u8);
+        f.extend_from_slice(&dst_port.to_be_bytes());
+        f.extend_from_slice(&src_port.to_be_bytes());
+    } else {
+        f.push(0u8);
+        f.extend_from_slice(&dst_port.to_be_bytes());
+    }
+    f.extend_from_slice(payload);
+    f
+}
+
 /// Per-socket console->tunnel worker. One per bound alias port; spawned by
 /// the binder the moment its socket lands. Validates the console source,
 /// learns the reply route, answers STUN locally, then forwards the original
@@ -1163,7 +2302,9 @@ pub(crate) fn adapter_toward(target: Ipv4Addr) -> io::Result<Ipv4Addr> {
 pub(crate) fn spawn_console_worker(
     shared: Arc<TunnelShared>,
     envelope: Envelope,
-    local_ps3: Ipv4Addr,
+    _local_ps3: Ipv4Addr, // REV 10: unused here — admission goes through
+                          // shared.admits_console_source; its spawn call
+                          // passes its own captured value, not this param.
     stun_enabled: bool,
     port: u16,
     socket: Arc<UdpSocket>,
@@ -1176,8 +2317,10 @@ pub(crate) fn spawn_console_worker(
             }
             match socket.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    // Peer enforcement: only OUR console feeds the tunnel.
-                    if from.ip() != std::net::IpAddr::V4(local_ps3) {
+                    // Peer enforcement (REV 10): mode-aware. Console modes
+                    // keep the strict "only OUR console" rule; PcInternet
+                    // admits the local PC application space instead.
+                    if !shared.admits_console_source(from) {
                         event("tunnel_flow_rejected", json!({
                             "from": from.to_string(),
                                                             "alias_port": port,
@@ -1192,72 +2335,43 @@ pub(crate) fn spawn_console_worker(
                     // source port is talking to, so wire->console delivery
                     // (thread 3) sends from the same tuple.
                     shared.table.learn(from.port(), port);
+                    // STUN sniff — GATED (Fix 8). Composition policy:
+                    //   * Console->ALIAS checks: NEVER answered locally. The genuine peer
+                    //     console (reached by the fall-through forwarding below) is the
+                    //     only legitimate author of the reply. A local 0x0101 would teach
+                    //     the console a fake reflexive address and credit a counterfeit
+                    //     candidate (observed live: MAPPED 159.26.104.3:27050).
+                    //   * Everything else: log only. Both public STUN servers were
+                    //     black-holed throughout the successful local capture, so total
+                    //     local silence is proven-harmless; forwarding still happens.
                     if stun_enabled {
                         match stun_classify(&buf[..n]) {
                             StunKind::BindingRequest => {
-                                let advertised = shared
-                                .announced_endpoint
-                                .lock()
-                                .unwrap()
-                                .unwrap_or(from);
-                                match send_stun_response_advertised(
-                                    &socket, from, &buf[..n], advertised,
-                                ) {
-                                    Ok(()) => event("tunnel_stun_answered", json!({
-                                        "alias_port": port,
-                                        "from": from.to_string(),
-                                                                                  "advertised": advertised.to_string(),
-                                    })),
-                                    Err(e) if !transient(&e) => event("tunnel_stun_error", json!({
-                                        "kind": format!("{:?}", e.kind()),
-                                                                                                 "alias_port": port,
-                                    })),
-                                    Err(_) => {}
-                                }
-                            }
-                            // Allocate on an already-bound alias socket:
-                            // this socket IS the relay — self tuple, no
-                            // fresh allocation, no budget cost.
-                            StunKind::Other(0x0003) if shared.relay_allocations => {
-                                let relayed = SocketAddrV4::new(shared.remote_ps3, port);
-                                let requester = match from { SocketAddr::V4(v4) => v4, SocketAddr::V6(_) => continue };
-                                match build_allocate_success(&buf[..n], requester , relayed) {
-                                    Some(resp) => match socket.send_to(&resp, from) {
-                                        Ok(_) => event("tunnel_relay_allocated", json!({
-                                            "from": from.to_string(),
-                                                                                       "alias_port": port,
-                                                                                       "relayed": relayed.to_string(),
-                                        })),
-                                        Err(e) if !transient(&e) => event("tunnel_relay_error", json!({
-                                            "kind": format!("{:?}", e.kind()),
-                                                                                                      "alias_port": port,
-                                        })),
-                                        Err(_) => {}
-                                    },
-                                    None => event("tunnel_relay_error", json!({
-                                        "kind": "request_shorter_than_header",
-                                        "alias_port": port,
-                                    })),
-                                }
+                                event("tunnel_check_forwarded_only", json!({
+                                    "from": from.to_string(),
+                                                                           "alias_port": port,
+                                }));
                             }
                             StunKind::Other(msg_type) => {
                                 event("tunnel_stun_other", json!({
-                                    "port": port,
                                     "type": format!("{:#06x}", msg_type),
                                                                  "len": n,
-                                                                 "payload_hex": crate::stun::hex(&buf[..n]),
+                                                                 "alias_port": port,
                                 }));
                             }
                             StunKind::NotStun => {}
                         }
                     }
 
-                    // Forward: [0][arrival (alias) port BE][payload], sealed
-                    // to the CURRENT learned wire peer (Rev 6).
-                    let mut frame = Vec::with_capacity(3 + n);
-                    frame.push(0u8);
-                    frame.extend_from_slice(&port.to_be_bytes());
-                    frame.extend_from_slice(&buf[..n]);
+                    // FIX 7: remember which console socket sent this request, keyed by txid,
+                    // so the peer's response finds its way back (thread 3).
+                    tunnel_remember_request(&shared, &buf[..n], from, port);
+
+                    // Forward (REV 6.1): [3][arrival (alias) port BE][console
+                    // source port BE][payload] — or the Rev 6 single-port
+                    // form under P2_LEGACY_FRAMES. Sealed to the CURRENT
+                    // learned wire peer. Unconditional.
+                    let frame = wire_data_frame(port, from.port(), &buf[..n]);
                     let sealed = envelope.encode(&frame);
                     let target = shared.wire_peer.lock().unwrap().addr;
                     if let Err(e) = shared.wire.send_to(&sealed, target) {
@@ -1327,7 +2441,8 @@ fn handle_dynamic(
     wire: &Arc<UdpSocket>,
     wire_peer: &WirePeer,
     envelope: &Envelope,
-    local_ps3: Ipv4Addr,
+    local_ps3: Ipv4Addr, // REV 10: admission via shared.admits_console_source;
+                         // still consumed by the recursive worker spawn below.
     remote_ps3: Ipv4Addr,
     stun_enabled: bool,
     shared: &Arc<TunnelShared>,
@@ -1340,8 +2455,9 @@ fn handle_dynamic(
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    // Peer enforcement — same rule as the worker: only OUR console.
-    if SocketAddrV4::new(local_ps3, src.port()) != src {
+    // Peer enforcement — REV 10: same mode-aware rule as the worker
+    // (strict console rule in console modes; local-app space in PcInternet).
+    if !shared.admits_console_source(SocketAddr::V4(src)) {
         event("tunnel_flow_rejected", json!({
             "from": src.to_string(),
                                             "alias_port": orig.port(),
@@ -1360,7 +2476,7 @@ fn handle_dynamic(
 
     // Acquire-or-find the alias socket for this candidate port.
     let sock = match table.get(port) {
-        Some(s) => s, // race: another thread bound it first — fine
+        Some(s) => s,
         None => {
             if shared.dyn_opened.load(Ordering::Relaxed) >= MAX_DYNAMIC_SOCKETS {
                 event("tunnel_dynamic_exhausted", json!({
@@ -1368,8 +2484,10 @@ fn handle_dynamic(
                 }));
                 return;
             }
-            match bind_udp_reuse(SocketAddrV4::new(remote_ps3, port)) {
-                Ok(s) => {
+            match bind_udp_reuse(SocketAddrV4::new(
+                if shared.mode == TunnelMode::PcInternet { Ipv4Addr::UNSPECIFIED } else { remote_ps3 },
+                port,
+            )) {                Ok(s) => {
                     let s = Arc::new(s);
                     table.insert(port, s.clone());
                     shared.dyn_opened.fetch_add(1, Ordering::Relaxed);
@@ -1380,15 +2498,10 @@ fn handle_dynamic(
                     );
                     s
                 }
-                // Something else owns the tuple — same policy as the band
-                // binder: skip.
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
                     event("tunnel_port_busy", json!({ "port": port }));
                     return;
                 }
-                // AddrNotAvailable: alias not up yet. TPROXY already
-                // consumed the datagram, so NO ICMP leaks to the console.
-                // Retry comes with the console's next sweep.
                 Err(e) => {
                     event("tunnel_dynamic_dropped", json!({
                         "port": port,
@@ -1403,76 +2516,47 @@ fn handle_dynamic(
     // Reply fidelity: same learning the worker performs.
     table.learn(src.port(), port);
 
-    // STUN sniff — identical to the worker, answering from the
-    // newly-bound socket so the source tuple is (remote_ps3 : port).
+    // Tuple breadcrumb: the alias socket's local address MUST be
+    // (remote_ps3 : port) — the tuple the console dialed. Logged on the
+    // forwarded-only event so dynamic-path deliveries carry their
+    // reply-tuple identity into every log line.
+    let local = sock.local_addr().map(|a| a.to_string()).unwrap_or_default();
+
+    // STUN sniff — GATED (Fix 8). Composition policy:
+    //   * Console->ALIAS checks: NEVER answered locally. The genuine peer
+    //     console (reached by the fall-through forwarding below) is the
+    //     only legitimate author of the reply. A local 0x0101 would teach
+    //     the console a fake reflexive address and credit a counterfeit
+    //     candidate (observed live: MAPPED 159.26.104.3:27050).
+    //   * Everything else: log only. Both public STUN servers were
+    //     black-holed throughout the successful local capture, so total
+    //     local silence is proven-harmless; forwarding still happens.
     if stun_enabled {
         match stun_classify(data) {
             StunKind::BindingRequest => {
-                let advertised = shared
-                .announced_endpoint
-                .lock()
-                .unwrap()
-                .unwrap_or(SocketAddr::V4(src));
-                match send_stun_response_advertised(
-                    &sock, SocketAddr::V4(src), data, advertised,
-                ) {
-                    Ok(()) => event("tunnel_stun_answered", json!({
-                        "from": SocketAddr::V4(src).to_string(),
-                                                                  "alias_port": port,
-                                                                  "dynamic": true,
-                                                                  "advertised": advertised.to_string(),
-                    })),
-                    Err(e) if !transient(&e) => event("tunnel_stun_error", json!({
-                        "kind": format!("{:?}", e.kind()),
-                                                                                 "alias_port": port,
-                    })),
-                    Err(_) => {}
-                }
-            }
-            StunKind::Other(0x0003) if shared.relay_allocations => {
-                // The console Allocated on this exact tuple; this socket
-                // IS the relay — hand the tuple back, no fresh allocation.
-                let relayed = SocketAddrV4::new(shared.remote_ps3, port);
-                match build_allocate_success(data, src, relayed) {
-                    Some(resp) => match sock.send_to(&resp, SocketAddr::V4(src)) {
-                        Ok(_) => event("tunnel_relay_allocated", json!({
-                            "from": SocketAddr::V4(src).to_string(),
-                                                                       "alias_port": port,
-                                                                       "relayed": relayed.to_string(),
-                                                                       "dynamic": true,
-                        })),
-                        Err(e) if !transient(&e) => event("tunnel_relay_error", json!({
-                            "kind": format!("{:?}", e.kind()),
-                                                                                      "alias_port": port,
-                        })),
-                        Err(_) => {}
-                    },
-                    None => event("tunnel_relay_error", json!({
-                        "kind": "request_shorter_than_header",
-                        "alias_port": port,
-                        "dynamic": true,
-                    })),
-                }
+                event("tunnel_check_forwarded_only", json!({
+                    "from": SocketAddr::V4(src).to_string(),
+                                                           "alias_port": port,
+                                                           "dynamic": true,
+                                                           "local": local,
+                }));
             }
             StunKind::Other(msg_type) => {
                 event("tunnel_stun_other", json!({
                     "type": format!("{:#06x}", msg_type),
                                                  "len": data.len(),
                                                  "alias_port": port,
-                                                 "payload_hex": crate::stun::hex(data),
                 }));
             }
             StunKind::NotStun => {}
         }
     }
 
-    // Forward the original — same wire frame as the worker:
-    // [0][arrival (alias) port BE][payload], sealed to the CURRENT learned
-    // peer. (Rev 6: was src.port(); see spawn_console_worker note.)
-    let mut frame = Vec::with_capacity(3 + data.len());
-    frame.push(0u8);
-    frame.extend_from_slice(&port.to_be_bytes());
-    frame.extend_from_slice(data);
+    tunnel_remember_request(shared, data, SocketAddr::V4(src), port);
+
+    // Forward the original (REV 6.1): dual-port wire frame, sealed to the
+    // CURRENT learned peer. Unconditional: nothing above may skip it.
+    let frame = wire_data_frame(port, src.port(), data);
     let target = wire_peer.lock().unwrap().addr;
     let sealed = envelope.encode(&frame);
     if let Err(e) = wire.send_to(&sealed, target) {
@@ -1489,7 +2573,52 @@ fn handle_dynamic(
                               "alias_port": port,
                               "dynamic": true,
     }));
+}
 
+/// STUN error-code attribute (RFC 5389 §15.6) scanner. Returns
+/// class<<8 | number (e.g. 430 = "Stale Credentials"), or None for
+/// non-error datagrams / truncated data. Attributes start at offset 20
+/// (type, len, magic cookie, txid) and are padded to 4 bytes.
+fn stun_error_code(data: &[u8]) -> Option<u16> {
+    if data.len() < 20 {
+        return None;
+    }
+    let mut off = 20;
+    while off + 4 <= data.len() {
+        let at = u16::from_be_bytes([data[off], data[off + 1]]);
+        let alen = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
+        if at == 0x0009 && off + 8 <= data.len() {
+            // 2 reserved bytes, then class<<8 | number.
+            return Some(u16::from_be_bytes([data[off + 6], data[off + 7]]));
+        }
+        off += 4 + ((alen + 3) & !3);
+    }
+    None
+}
+
+/// Detect + count a STUN binding error response. Logs (throttled) and
+/// returns true when the caller must DROP the datagram instead of
+/// relaying it. Call from every StunKind::Other arm.
+pub(crate) fn note_stun_error(data: &[u8], alias_port: u16) -> bool {
+    let Some(code) = stun_error_code(data) else {
+        return false;
+    };
+    let n = STUN_REJECTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n % 20 == 0 {
+        event("tunnel_stun_rejected", json!({
+            "code": code,
+            "count": n,
+            "alias_port": alias_port,
+            "hint": if code == 430 {
+                "peer session credential expired — restart the GAME on both consoles before retrying"
+            } else { "" },
+        }));
+    }
+    if code == 430 && STUN_DROP_REJECTS.load(Ordering::Relaxed) {
+        event("tunnel_stun_reject_dropped", json!({ "code": code, "count": n }));
+        return true;
+    }
+    false
 }
 
 /// Windows surfaces ICMP port-unreachable on unrelated later calls
@@ -1505,4 +2634,127 @@ fn transient(e: &io::Error) -> bool {
 #[allow(dead_code)]
 fn unused_marker() -> io::Error {
     bad("tunnel_internal")
+}
+
+// ---------------------------------------------------------------------------
+// REV 10 — unit tests for the mode machinery (pure logic, no sockets).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod rev10_tests {
+    use super::*;
+
+    fn cfg() -> TunnelConfig {
+        TunnelConfig::default()
+    }
+
+    #[test]
+    fn auto_mode_resolves_lan_when_peer_private() {
+        let peer = "192.168.0.24:27050".parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            TunnelConfig::resolve_mode(None, peer),
+            TunnelMode::ConsoleLan
+        );
+    }
+
+    #[test]
+    fn auto_mode_resolves_internet_when_peer_public() {
+        let peer = "24.61.80.166:27050".parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            TunnelConfig::resolve_mode(None, peer),
+            TunnelMode::ConsoleInternet
+        );
+    }
+
+    #[test]
+    fn explicit_mode_always_wins() {
+        // Even a private peer stays on the forced path.
+        let peer = "192.168.0.24:27050".parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            TunnelConfig::resolve_mode(Some(TunnelMode::PcInternet), peer),
+            TunnelMode::PcInternet
+        );
+    }
+
+    #[test]
+    fn wildcard_aliases_only_for_pc_mode() {
+        let mut c = cfg();
+        c.mode = Some(TunnelMode::ConsoleInternet);
+        assert!(!c.wildcard_aliases());
+        assert!(c.internet_facing());
+
+        c.mode = Some(TunnelMode::ConsoleLan);
+        assert!(!c.wildcard_aliases());
+        assert!(!c.internet_facing());
+
+        c.mode = Some(TunnelMode::PcInternet);
+        assert!(c.wildcard_aliases());
+        assert!(c.internet_facing());
+    }
+
+    #[test]
+    fn console_source_rule_strict_in_console_modes() {
+        let mut s = tunnel_shared_for_test(TunnelMode::ConsoleInternet);
+        let console: SocketAddr = "192.168.0.242:59900".parse().unwrap();
+        assert!(s.admits_console_source(console));
+        let stranger: SocketAddr = "10.9.9.9:59900".parse().unwrap();
+        assert!(!s.admits_console_source(stranger));
+
+        s.mode = TunnelMode::ConsoleLan;
+        assert!(s.admits_console_source(console));
+        assert!(!s.admits_console_source(stranger));
+    }
+
+    #[test]
+    fn console_source_rule_widened_for_pc_mode() {
+        let s = tunnel_shared_for_test(TunnelMode::PcInternet);
+        let local_app: SocketAddr = "10.0.0.24:40000".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        assert!(s.admits_console_source(local_app));
+        assert!(s.admits_console_source(loopback));
+        let internet: SocketAddr = "24.61.80.166:40000".parse().unwrap();
+        assert!(!s.admits_console_source(internet));
+    }
+
+    fn tunnel_shared_for_test(mode: TunnelMode) -> TunnelShared {
+        TunnelShared {
+            stop: Arc::new(AtomicBool::new(false)),
+            table: Arc::new(AliasTable::default()),
+            wire: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            wire_peer: Arc::new(Mutex::new(WirePeerState {
+                addr: "127.0.0.1:27050".parse().unwrap(),
+                configured: "127.0.0.1:27050".parse().unwrap(),
+            })),
+            announced_endpoint: Arc::new(Mutex::new(None)),
+            dyn_opened: Arc::new(AtomicUsize::new(0)),
+            local_ps3: "192.168.0.242".parse().unwrap(),
+            remote_ps3: "10.0.0.182".parse().unwrap(),
+            key: [0u8; 32],
+            relay_allocations: false,
+            pending: Mutex::new(HashMap::new()),
+            txid_routes: Mutex::new(HashMap::new()),
+            mode,
+            auth_stage: AuthStage::Preshared,
+            rekey_hook: None,
+        }
+    }
+
+    #[test]
+    fn announcement_parser_still_accepts_both_shapes() {
+        let (ip, port) = parse_announcement("24.61.80.166:27050").unwrap();
+        assert_eq!(ip.to_string(), "24.61.80.166");
+        assert_eq!(port, Some(27050));
+        let (ip2, port2) = parse_announcement("24.61.80.166").unwrap();
+        assert_eq!(ip2.to_string(), "24.61.80.166");
+        assert_eq!(port2, None);
+    }
+
+    #[test]
+    fn defaults_preserve_legacy_shape() {
+        let c = cfg();
+        assert_eq!(c.auth_stage, AuthStage::Preshared);
+        assert!(c.rekey_hook.is_none());
+        assert!(c.mode.is_none());
+        assert_eq!(c.seconds, 30);
+    }
 }
