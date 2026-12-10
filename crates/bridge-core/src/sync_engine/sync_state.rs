@@ -1,16 +1,3 @@
-// sync_state.rs — the sync engine core: per-session state, the up/down
-// observers (console<->CM translation), stateless manifest translation
-// (5206 -> 151 -> 147 -> 5207), harvest, and the session pushes (850/880/
-// 783/5501). Transport invariants preserved from the proven file:
-//   * 5206 swallowed -> 151 Cloud.EnumerateUserFiles#1 injected upstream on
-//     the already-authenticated CM session -> 147 matched by jobid,
-//     withheld, converted to a legacy 5207. NEVER the WebAPI path; NEVER a
-//     146 envelope.
-//   * Silence is the enemy: every swallowed request is eventually answered
-//     (manifest / Busy on timeout / FileNotFound refusals).
-//   * Every 147 matching OUR pending jobid is withheld even on parse failure.
-//   * The refresh token never enters the logger or leaves the CM pipe path.
-
 use crate::protocol as p;
 use super::sync_helpers::{
     back_translate_masked_name, build_masked_filename, cs_event, masked_filename_is_canonical,
@@ -30,32 +17,25 @@ use serde_json::json;
 use std::io;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-// ---------------------------------------------------------------------------
-// Policy + phases + types.
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug)]
 pub struct CloudSyncPolicy {
     pub armed: bool,
-    /// Empty/tombstone-only manifest answers Busy (never OK-empty) — the
-    /// manifest-layer shield. Superseded in the synthesis arm by
-    /// ok_empty_manifest, but kept as the Busy-on-timeout fallback.
+
     pub empty_manifest_guard: bool,
     pub synthesize_on_silence: bool,
-    /// Mode B: answer every 5206 instantly with Busy, no upstream enumerate.
+
     pub busy_stub: bool,
     pub appinfo_probe: bool,
     pub synth_appinfo: bool,
     pub wake_push: bool,
     pub upload_probe: bool,
-    /// Master switch for the upload broker (console GR2/GR3 leg + replay).
+
     pub upload_broker: bool,
-    /// Reachable-backend + empty PS3 half => OK-empty 5207 (upload trigger).
+
     pub ok_empty_manifest: bool,
-    /// Bridge-initiated mirroring of cloud-resident files into PS3-half
-    /// names once per session (unilateral upload trigger).
+
     pub harvest_upload: bool,
-    /// Mint+push our own 850 when Valve sends none (default true).
+
     pub mint_session_token: bool,
 }
 
@@ -68,10 +48,11 @@ impl Default for CloudSyncPolicy {
             busy_stub: false,
             appinfo_probe: false,
             synth_appinfo: true,
-            wake_push: true,
+
+            wake_push: false,
             upload_probe: false,
             upload_broker: false,
-            ok_empty_manifest: false,
+            ok_empty_manifest: true,
             harvest_upload: false,
             mint_session_token: true,
         }
@@ -87,7 +68,6 @@ pub enum Phase {
     GuardTripped,
 }
 
-/// The ONE upstream-upload state machine (probe / replay / harvest share it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadPhase {
     Idle,
@@ -100,18 +80,14 @@ pub struct UploadJob {
     pub masked_name: String,
     pub sha_hex: String,
     pub payload: Vec<u8>,
-    pub kind: &'static str, // "probe" | "replay" | "harvest"
-    /// Console's real era name for replay jobs (None for probe/harvest).
+    pub kind: &'static str,
+
     pub era_name: Option<String>,
     pub abort: bool,
-    /// Session generation in which the abort+retry budget was spent.
-    /// `None` = budget not yet spent; `Some(gen)` where gen < the current
-    /// session generation means the job is eligible for one fresh Begin
-    /// attempt after the CM leg reopened (see NEXT-SESSION RE-ARM).
+
     pub abort_spent_gen: Option<u64>,
 }
 
-/// One cloud file as seen in Valve's enumerate / our 5207.
 #[derive(Clone, Debug)]
 pub struct CloudFile {
     pub name: String,
@@ -120,6 +96,8 @@ pub struct CloudFile {
     pub time_stamp: u64,
     pub explicit_delete: bool,
     pub url: Option<String>,
+
+    pub platforms: u32,
 }
 
 pub struct CloudSyncState {
@@ -130,16 +108,18 @@ pub struct CloudSyncState {
     pub last_ufs_jobid: Option<u64>,
     pub(crate) hdr_steamid: Option<u64>,
     pub(crate) hdr_session: Option<u64>,
+
+    pub(crate) send_path_prefixes: bool,
     pub(crate) remote_files_total: u64,
     pub(crate) last_manifest: Vec<CloudFile>,
-    /// Raw (pre-filter) enumerate result — the harvest's source list.
+
     pub(crate) valve_files: Vec<CloudFile>,
     pub(crate) pending_cm_jobid: Option<u64>,
     pub(crate) self_jobid_next: u64,
     pub(crate) last_failure_at: Option<Instant>,
     pub(crate) last_error: Option<&'static str>,
     pub(crate) ufs_session_token: Option<u64>,
-    /// Genuine AM token relayed from Valve (850), if ever pushed.
+
     pub(crate) valve_session_token: Option<u64>,
     pub(crate) ufs_logged_in: bool,
     pub(crate) last_login_token: Option<u64>,
@@ -150,34 +130,37 @@ pub struct CloudSyncState {
     pub(crate) appinfo_injected_at: Option<Instant>,
     pub(crate) manifest_delivered_at: Option<Instant>,
     pub(crate) wake_pushes_done: u32,
-    pub(crate) session_started_at: Instant,
     pub(crate) pending_console_frames: Vec<Vec<u8>>,
     pub(crate) pending_upstream_frames: Vec<Vec<u8>>,
     pub(crate) last_5501_frame: Option<Vec<u8>>,
-    // ---- consolidated upstream-upload machine --------------------------
+
     pub(crate) upload_phase: UploadPhase,
     pub(crate) upload_jobid: Option<u64>,
     pub(crate) upload_current: Option<UploadJob>,
     pub(crate) upload_queue: std::collections::VecDeque<UploadJob>,
-    /// In-session admissions awaiting CM-leg replay (RAW bytes inline, RAM).
+
+    pub(crate) launch_intent_jobid: Option<u64>,
+
     pub(crate) pending_replay_jobs: Vec<AdmittedUpload>,
-    /// Cache of answered 5220 verdicts this session, keyed by era name
-    /// (DELETE-RETRY POLICY): one Cloud.Delete flight per name per
-    /// session; repeats are answered from cache so the console learns
-    /// "still exists, retry later" instead of looping fresh flights.
+
     pub delete_verdict_cache: std::collections::HashMap<String, bool>,
-    /// next 5207 synthesis as explicit-delete entries and consumed by the
-    /// Cloud.Delete replay when the enumerate arm fires.
+
     pub pending_deletes: Vec<String>,
-    /// Single-flight Cloud.Delete#1 conversation with Valve, keyed by our
-    /// strict-canonical jobid (reply 147 matched by jobid_target).
+
     pub delete_in_flight: DeleteInFlight,
-    /// Harvest commits this session: (masked_name, size, sha1) — the data
-    /// rides the tuple because no store exists to look it up later.
+
     pub(crate) harvest_done: Vec<(String, u32, Vec<u8>)>,
     pub(crate) harvest_fetch_list: Vec<(String, u32, String, String)>,
     pub(crate) harvest_index: usize,
+
+    pub(crate) enumerate_completed_ok: bool,
+
+    pub(crate) last_enumerate_eresult: Option<u32>,
     pub(crate) last_live_appinfo_kv: Option<Vec<u8>>,
+
+    pub(crate) change_number_current: Option<u64>,
+
+    pub(crate) sha_cache: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl Default for CloudSyncState {
@@ -188,7 +171,7 @@ impl Default for CloudSyncState {
 
 impl CloudSyncState {
     pub fn new(policy: CloudSyncPolicy) -> Self {
-        // Harvest => enumerate normalization (operator invariant).
+
         let policy = if policy.harvest_upload && !policy.synthesize_on_silence {
             CloudSyncPolicy {
                 synthesize_on_silence: true,
@@ -203,6 +186,7 @@ impl CloudSyncState {
             awaiting_since: None,
             unanswered_logged: false,
             last_ufs_jobid: None,
+            send_path_prefixes: false,
             hdr_steamid: None,
             hdr_session: None,
             remote_files_total: 0,
@@ -230,7 +214,6 @@ impl CloudSyncState {
             appinfo_injected_at: None,
             manifest_delivered_at: None,
             wake_pushes_done: 0,
-            session_started_at: Instant::now(),
             pending_console_frames: Vec::new(),
             pending_upstream_frames: Vec::new(),
             last_5501_frame: None,
@@ -238,6 +221,7 @@ impl CloudSyncState {
             upload_jobid: None,
             upload_current: None,
             upload_queue: std::collections::VecDeque::new(),
+            launch_intent_jobid: None,
             pending_replay_jobs: Vec::new(),
             pending_deletes: Vec::new(),
             delete_verdict_cache: std::collections::HashMap::new(),
@@ -245,17 +229,24 @@ impl CloudSyncState {
             harvest_done: Vec::new(),
             harvest_fetch_list: Vec::new(),
             harvest_index: 0,
+            enumerate_completed_ok: false,
+            last_enumerate_eresult: None,
             last_live_appinfo_kv: None,
+            change_number_current: None,
+            sha_cache: std::collections::HashMap::new(),
         }
     }
 
-    /// Compatibility shim for the gateway call site (no-op: the CM-route
-    /// design needs no credential handoff).
     pub fn set_credentials(&mut self, _refresh_token: &str) {}
 
-    /// Record the bridge's console-facing address as the advertised UFS
-    /// endpoint (set by the gateway right after the 751 lands).
     pub fn set_ufs_endpoint(&mut self, ip_be: u32, port: u16) {
+        if std::env::var("P2M_NO_UFS_ENDPOINT").ok().as_deref() == Some("1") {
+            cs_event(
+                "cloud_sync_ufs_endpoint_experiment",
+                json!({"mode": "no_ufs_endpoint", "note": "880 type-21 and 5501 UFS announcement suppressed; watching for CM-leg UFS fallback"}),
+            );
+            return;
+        }
         self.ufs_endpoint = Some((ip_be, port));
     }
 
@@ -263,28 +254,137 @@ impl CloudSyncState {
         self.policy.armed && id != 5463 && CURRENTLY_SUPPRESSED.contains(&id)
     }
 
-    /// UFS-leg gate: is the sync engine armed for this session? Read once
-    /// by the relay-leg thread at attach time (gateway.rs) to decide
-    /// observe-only vs. full dispatch. The flag is fixed for the session's
-    /// lifetime (set from --sync-engine at serve time), so a single read
-    /// is race-free by construction.
     pub fn policy_armed_cached(&self) -> bool {
         self.policy.armed
     }
 
-    /// Strict-canonical GlobalID allocation (+1 = sequence bump).
     pub(crate) fn allocate_jobid(&mut self) -> u64 {
         let job = self.self_jobid_next;
         self.self_jobid_next = self.self_jobid_next.wrapping_add(1);
         job
     }
+
+    pub fn journal_spool_upload(&self, entry: &AdmittedUpload) {
+        super::sync_journal::spool_upload(entry);
+
+        if let (Some(steamid), Some(ts)) = (self.hdr_steamid, entry.declared_ts) {
+            super::sync_stamp_ledger::store_upload_ts(steamid, &entry.masked_name, ts);
+        }
+
+        super::sync_known_registry::remember_upload(
+            &super::sync_known_registry::KnownFileRecord {
+                era_name: entry.era_name.clone(),
+                masked_name: entry.masked_name.clone(),
+                sha1_hex: super::sync_helpers::to_hex(&entry.sha1),
+                size: entry.size,
+                declared_ts: entry.declared_ts,
+            },
+        );
+    }
+
+    pub fn journal_replay_on_attach(&mut self) {
+        let (uploads, deletes) = super::sync_journal::load_all();
+        let uploads_queued = uploads.len();
+        let delete_count = deletes.len();
+        for u in uploads {
+            let entry = u.0;
+
+            if let (Some(steamid), Some(ts)) = (self.hdr_steamid, entry.declared_ts) {
+                super::sync_stamp_ledger::store_upload_ts(
+                    steamid,
+                    &entry.masked_name,
+                    ts,
+                );
+            }
+            self.upload_queue.push_back(UploadJob {
+                masked_name: entry.masked_name.clone(),
+                sha_hex: super::sync_helpers::to_hex(&entry.sha1),
+                payload: entry.raw,
+                kind: "replay",
+                era_name: Some(entry.era_name),
+                abort: false,
+                abort_spent_gen: None,
+            });
+        }
+        for d in deletes {
+            let record = d.0;
+            if !self.pending_deletes.contains(&record.masked_name) {
+                self.pending_deletes.push(record.masked_name.clone());
+            }
+        }
+        if uploads_queued > 0 || delete_count > 0 {
+            super::sync_tap::cs_event(
+                "cloud_sync_journal_replay_armed",
+                serde_json::json!({
+                    "uploads_queued": uploads_queued,
+                    "delete_tombstones_restored": delete_count,
+                }),
+            );
+        }
+    }
+
+    pub fn journal_clear_upload(&self, masked_name: &str, sha1: &[u8]) {
+        super::sync_journal::clear_upload(masked_name, sha1);
+    }
+
+    pub fn journal_clear_upload_by_digest(&self, masked_name: &str) {
+        super::sync_journal::clear_upload_by_digest(masked_name);
+    }
+
+    pub(crate) fn next_wake_change_number(&mut self) -> u64 {
+        let Some(steamid) = self.hdr_steamid else {
+
+            let next = self.change_number_current.map_or(wallclock_seed(), |c| c + 1);
+            self.change_number_current = Some(next);
+            return next;
+        };
+        if self.change_number_current.is_none() {
+
+            let next = match super::sync_stamp_ledger::load_change_number(steamid) {
+                Some(persisted) => {
+                    cs_event(
+                        "cloud_sync_change_number_seeded_persisted",
+                        json!({"note": "resuming above the last consumed seed"}),
+                    );
+                    persisted.saturating_add(1)
+                }
+                None => {
+                    cs_event(
+                        "cloud_sync_change_number_seeded_wallclock",
+                        json!({"note": "no persisted seed; wall-clock domain base"}),
+                    );
+                    wallclock_seed()
+                }
+            };
+            self.change_number_current = Some(next);
+            return next;
+        }
+        let next = self.change_number_current.map_or(wallclock_seed(), |c| c + 1);
+        self.change_number_current = Some(next);
+        next
+    }
+
+    pub(crate) fn bridge_now_secs(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn authored_upload_ts(&self, masked_name: &str) -> Option<u64> {
+        let steamid = self.hdr_steamid?;
+        let ts = super::sync_stamp_ledger::load_upload_ts(steamid, masked_name)?;
+        Some(ts.min(self.bridge_now_secs()))
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Header helpers — every synthesized frame echoes the console's identity;
-// eresult rides header field 13 and frames carrying it go out via Respond
-// (the generic scrub strips it).
-// ---------------------------------------------------------------------------
+fn wallclock_seed() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(GLOBALID_EPOCH_2005)
+}
 
 pub(crate) fn push_identity_header(state: &CloudSyncState, header: &mut Vec<u8>) {
     if let Some(steamid) = state.hdr_steamid {
@@ -308,8 +408,6 @@ pub(crate) fn push_ereply_header(
     p::vi(HDR_ERESULT_FIELD, eresult as u64, header);
 }
 
-/// Upstream service-call header: steamid, session, our jobid_source, and the
-/// target_job_name that routes the call (SteamKit SendMessage form).
 pub(crate) fn push_service_header(
     state: &CloudSyncState,
     jobid: u64,
@@ -321,10 +419,6 @@ pub(crate) fn push_service_header(
     put_string_field(header, HDR_TARGET_JOB_NAME_FIELD, method);
 }
 
-// ---------------------------------------------------------------------------
-// Frame drains (public API used by gateway.rs).
-// ---------------------------------------------------------------------------
-
 pub fn drain_pending_console_frames(state: &mut CloudSyncState) -> Vec<Vec<u8>> {
     std::mem::take(&mut state.pending_console_frames)
 }
@@ -332,10 +426,6 @@ pub fn drain_pending_console_frames(state: &mut CloudSyncState) -> Vec<Vec<u8>> 
 pub fn drain_pending_upstream_frames(state: &mut CloudSyncState) -> Vec<Vec<u8>> {
     std::mem::take(&mut state.pending_upstream_frames)
 }
-
-// ---------------------------------------------------------------------------
-// 5207 synthesis — proto-verified legacy manifest.
-// ---------------------------------------------------------------------------
 
 fn build_file_list_response(
     state: &CloudSyncState,
@@ -355,11 +445,24 @@ fn build_file_list_response(
         if f.explicit_delete {
             p::vi(UFS_FILE_IS_EXPLICIT_DELETE_FIELD, 1, &mut file_msg);
         }
-        // All-platforms mask: any narrower mask would skip PS3-only files.
-        p::vi(UFS_FILE_PLATFORMS_TO_SYNC_FIELD, PLATFORMS_ALL as u64, &mut file_msg);
+
+        let served_mask = f.platforms | PLATFORM_PS3;
+        if served_mask != PLATFORMS_ALL {
+            cs_event(
+                "cloud_sync_platforms_mask_widened",
+                json!({
+                    "stored_mask": f.platforms,
+                    "served_mask": served_mask,
+                }),
+            );
+        }
+        p::vi(UFS_FILE_PLATFORMS_TO_SYNC_FIELD, served_mask as u64, &mut file_msg);
         put_bytes_field(&mut body, UFS_FILES_FIELD, &file_msg);
     }
-    p::bin(UFS_PATH_PREFIXES_FIELD, b"", &mut body); // identity prefixes
+
+    if state.send_path_prefixes {
+        p::bin(UFS_PATH_PREFIXES_FIELD, b"", &mut body);
+    }
 
     let mut header: Vec<u8> = Vec::new();
     push_identity_header(state, &mut header);
@@ -370,15 +473,22 @@ fn build_file_list_response(
     p::message(EMSG_UFS_GET_FILE_LIST_FOR_APP_RESPONSE, &header, &body)
 }
 
-fn guard_empty_manifest(manifest: &[CloudFile], policy: &CloudSyncPolicy) -> Option<u32> {
+fn guard_empty_manifest(
+    manifest: &[CloudFile],
+    policy: &CloudSyncPolicy,
+    enumerate_completed_ok: bool,
+) -> Option<u32> {
     let destructive = manifest.is_empty() || manifest.iter().all(|f| f.explicit_delete);
     if destructive && policy.empty_manifest_guard {
+        return Some(ERESULT_BUSY);
+    }
+
+    if destructive && !enumerate_completed_ok {
         return Some(ERESULT_BUSY);
     }
     None
 }
 
-/// Build the upstream enumerate request (151, no wrapper — the proven form).
 pub fn build_enumerate_request(steamid: u64, session: u32, jobid: u64) -> Vec<u8> {
     let mut body: Vec<u8> = Vec::new();
     p::vi(CLOUD_REQ_APPID_FIELD, APP_PORTAL2 as u64, &mut body);
@@ -392,16 +502,13 @@ pub fn build_enumerate_request(steamid: u64, session: u32, jobid: u64) -> Vec<u8
     p::message(EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, &header, &body)
 }
 
-// ---------------------------------------------------------------------------
-// Upstream observer (client/console -> Steam).
-// ---------------------------------------------------------------------------
-
+#[derive(Debug)]
 pub enum UpAction {
-    /// Forward (possibly modified) bytes upstream.
+
     Continue(Vec<u8>),
-    /// Swallow; write this complete frame to the console via Respond path.
+
     Respond(Vec<u8>),
-    /// Swallow; write this frame upstream (authenticated CM session).
+
     Inject(Vec<u8>),
 }
 
@@ -414,12 +521,11 @@ pub fn observe_up(
     tap_payload("client", id, message);
     check_silence(state);
 
-    pump_replay_jobs(state);   // absorb broker admissions (gateway drain)
-    pump_harvest(state);       // fetch next harvest source into the queue
-    pump_upload_queue(state);  // send at most one Begin per idle tick
-    pump_delete_timeout(state); // deferred 5220 timeout armor (Cloud.Delete)
+    pump_replay_jobs(state);
+    pump_harvest(state);
+    pump_upload_queue(state);
+    pump_delete_timeout(state);
 
-    // ---- timeout armor: never leave the console awaiting ---------------
     if state.awaiting_since.is_some()
         && state.unanswered_logged
         && state.last_ufs_jobid.is_some()
@@ -440,7 +546,7 @@ pub fn observe_up(
         }
 
         if state.policy.armed {
-            // ---- 5213 UFS login: answer OK, record token comparison ------
+
             if id == EMSG_UFS_LOGIN_REQUEST {
                 if let Ok((_, _header, body)) = p::proto(message) {
                     let bf = p::fields(&body).ok();
@@ -468,7 +574,6 @@ pub fn observe_up(
                 }
             }
 
-            // ---- 5210 download + 5230 single-file-info: gated handlers ---
             if id == EMSG_UFS_DOWNLOAD_REQUEST {
                 if let Some(frame) = handle_download_request(state, message)? {
                     return Ok(Some(UpAction::Respond(frame)));
@@ -495,6 +600,15 @@ pub fn observe_up(
                         state.last_ufs_jobid = p::uint(&hf, HDR_JOBID_SOURCE_FIELD).ok().flatten();
                     }
                 }
+
+                state.send_path_prefixes =
+                    p::proto(message).ok().map_or(false, |(_, _, body)| {
+                        p::fields(&body)
+                            .ok()
+                            .and_then(|bf| p::uint(&bf, UFS_SEND_PATH_PREFIXES_FIELD).ok().flatten())
+                            .unwrap_or(0)
+                            != 0
+                    });
                 cs_event(
                     "cloud_sync_ufs_request",
                     json!({
@@ -506,8 +620,7 @@ pub fn observe_up(
                     }),
                 );
 
-                // Mode B: instant Busy stub (discriminating experiment).
-                if state.policy.armed && state.policy.busy_stub {
+                if state.policy.busy_stub {
                     state.awaiting_since = None;
                     state.phase = Phase::GuardTripped;
                     let frame = build_file_list_response(state, &[], ERESULT_BUSY);
@@ -519,8 +632,6 @@ pub fn observe_up(
                     return Ok(Some(UpAction::Respond(frame)));
                 }
 
-                // Swallow + inject: the proven transport. One in flight;
-                // 60s backoff after a failed enumerate.
                 if state.policy.armed && state.policy.synthesize_on_silence {
                     let on_backoff = state
                     .last_failure_at
@@ -550,7 +661,6 @@ pub fn observe_up(
         Ok(Some(UpAction::Continue(message.to_vec())))
 }
 
-/// Era 5214 for a console 5213.
 fn build_ufs_login_response(
     state: &CloudSyncState,
     req_jobid: Option<u64>,
@@ -563,13 +673,6 @@ fn build_ufs_login_response(
     p::message(EMSG_UFS_LOGIN_RESPONSE, &header, &body)
 }
 
-/// DISABLED-ENGINE BUSY REPLIES (2026-12-02): with --sync-engine false the
-/// bridge must never leave a console UFS request unanswered — silence is
-/// what historically let the era client reconcile (wipe) local PS3 saves.
-/// Instead, answer every known request emsg with a Busy-shaped era reply:
-/// "cloud temporarily unavailable, do not touch local files." Replies only;
-/// no state mutation, no manifest synthesis, no admitted/deleted anything.
-/// Called from the gateway's disabled UFS leg with the session locked.
 pub fn disabled_busy_reply(state: &mut CloudSyncState, message: &[u8]) -> Option<Vec<u8>> {
     let id = p::id(message).ok()?;
     let (_, header, _body) = p::proto(message).ok()?;
@@ -596,36 +699,32 @@ pub fn disabled_busy_reply(state: &mut CloudSyncState, message: &[u8]) -> Option
     };
 
     match id {
-        // 5206 manifest: Busy 5207 with EMPTY files — the manifest-layer
-        // shield (never an OK-empty list, which is what caused wipes).
+
         EMSG_UFS_GET_FILE_LIST_FOR_APP => {
             state.phase = Phase::GuardTripped;
             state.awaiting_since = None;
             Some(build_file_list_response(state, &[], ERESULT_BUSY))
         }
-        // 5213 UFS logon: Busy 5214 (the client retries, never syncs).
+
         EMSG_UFS_LOGIN_REQUEST => {
             let mut body = Vec::new();
             p::vi(UFS_LOGIN_RESP_ERESULT_FIELD, ERESULT_BUSY as u64, &mut body);
             Some(busy_reply(EMSG_UFS_LOGIN_RESPONSE, body))
         }
-        // 5202 upload request: Busy 5203 (transfer never starts, nothing
-        // staged, nothing overwritten).
+
         EMSG_UFS_UPLOAD_FILE_REQUEST => {
             let mut body = Vec::new();
             p::vi(1, ERESULT_BUSY as u64, &mut body);
             Some(busy_reply(EMSG_UFS_UPLOAD_FILE_RESPONSE, body))
         }
-        // 5210 download: Busy 5211 — no redirect, no file data, so the
-        // console can never overwrite a local save with cloud content.
+
         EMSG_UFS_DOWNLOAD_REQUEST => {
             let mut body = Vec::new();
             p::vi(DL_RESP_ERESULT_FIELD, ERESULT_BUSY as u64, &mut body);
             p::vi(DL_RESP_APP_ID_FIELD, app as u64, &mut body);
             Some(busy_reply(EMSG_UFS_DOWNLOAD_RESPONSE, body))
         }
-        // 5230 single-file info: Busy 5231 (no digests -> no
-        // download-if-cloud-newer reconciliation).
+
         EMSG_UFS_GET_SINGLE_FILE_INFO => {
             let mut body = Vec::new();
             p::vi(DL_RESP_ERESULT_FIELD, ERESULT_BUSY as u64, &mut body);
@@ -635,15 +734,13 @@ pub fn disabled_busy_reply(state: &mut CloudSyncState, message: &[u8]) -> Option
             }
             Some(busy_reply(EMSG_UFS_GET_SINGLE_FILE_INFO_RESPONSE, body))
         }
-        // 5251 commit: Busy 5252 (admission refused — the engine is off).
+
         EMSG_UFS_UPLOAD_COMMIT => {
             let mut body = Vec::new();
             p::vi(DL_RESP_ERESULT_FIELD, ERESULT_BUSY as u64, &mut body);
             Some(busy_reply(EMSG_UFS_UPLOAD_COMMIT_RESPONSE, body))
         }
-        // 5219 delete: FAIL 5220 — with the engine off nothing may ever
-        // be deleted, locally or remotely. Fail (not Busy) so the client
-        // does not retry-loop the delete.
+
         EMSG_UFS_DELETE_FILE_REQUEST => {
             let mut body = Vec::new();
             p::vi(DEL_RESP_ERESULT_FIELD, ERESULT_FAIL as u64, &mut body);
@@ -655,23 +752,19 @@ pub fn disabled_busy_reply(state: &mut CloudSyncState, message: &[u8]) -> Option
             push_ereply_header(state, job, ERESULT_FAIL, &mut h);
             Some(p::message(EMSG_UFS_DELETE_FILE_RESPONSE, &h, &body))
         }
-        _ => None, // chunks/heartbeats/responses: nothing to answer
+        _ => None,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Downstream observer (Steam -> console).
-// ---------------------------------------------------------------------------
-
+#[derive(Debug)]
 pub enum DownAction {
     Deliver(Vec<u8>),
     Withhold,
-    /// Swallow; write this complete frame console-ward.
+
     Respond(Vec<u8>),
     Abort(&'static str),
 }
 
-/// Parse a 147 header into (jobid_target, eresult).
 pub(crate) fn parse_147_head(message: &[u8]) -> Option<(Option<u64>, u64)> {
     let (_, header, _body) = p::proto(message).ok()?;
     let hf = p::fields(&header).ok()?;
@@ -688,7 +781,7 @@ pub fn observe_down(
     cloud_sync_tap("server", id, message.len());
     tap_payload("server", id, message);
     check_silence(state);
-    // Newly committed harvest files: one unsolicited era-valid 5211 each.
+
     if !state.harvest_done.is_empty() {
         harvest_notify_push(state);
     }
@@ -697,7 +790,6 @@ pub fn observe_down(
         state.last_5501_frame = Some(message.to_vec());
     }
 
-    // ---- Genuine AM session token (Path A): record, always deliver -------
     if id == EMSG_CLIENT_SESSION_TOKEN {
         let token = p::proto(message)
         .ok()
@@ -716,7 +808,6 @@ pub fn observe_down(
         return Ok(DownAction::Deliver(message.to_vec()));
     }
 
-    // ---- UFS availability splice -----------------------------------------
     if id == EMSG_CLIENT_SERVERS_AVAILABLE
         && state.policy.armed
         && state.ufs_endpoint.is_some()
@@ -734,7 +825,6 @@ pub fn observe_down(
             }
         }
 
-        // ---- 147: our own service-method replies ---------------------------
         if id == EMSG_SERVICE_METHOD_RESPONSE {
             let Some((job_target, eresult)) = parse_147_head(message) else {
                 return Ok(DownAction::Deliver(message.to_vec()));
@@ -744,14 +834,42 @@ pub fn observe_down(
                 return action;
             }
 
-            // OUR pending enumerate: withhold even on parse failure.
             if state.pending_cm_jobid.is_some() {
                 let job_match = job_target.is_some_and(|jt| Some(jt) == state.pending_cm_jobid);
                 if job_match {
                     state.pending_cm_jobid = None;
+                    state.last_enumerate_eresult = Some(eresult as u32);
+
+                    if eresult != ERESULT_OK as u64 {
+                        state.last_failure_at = Some(Instant::now());
+                        state.last_error = Some("cloud_enumerate_eresult");
+                        state.phase = Phase::GuardTripped;
+                        let frame = build_file_list_response(state, &[], ERESULT_BUSY);
+                        cs_event(
+                            "cloud_sync_enumerate_non_ok_busy",
+                            json!({
+                                "eresult": eresult,
+                                "jobid": job_target,
+                                "bytes": frame.len(),
+                            }),
+                        );
+                        tap_payload("client", EMSG_UFS_GET_FILE_LIST_FOR_APP_RESPONSE, &frame);
+                        return Ok(DownAction::Respond(frame));
+                    }
                     let parsed = p::proto(message).ok().map(|(_, _, body)| body);
                     return match parsed.and_then(|body| parse_cloud_enumerate(body).ok().flatten()) {
                         Some(manifest) => {
+
+                            state.enumerate_completed_ok = true;
+
+                            for f in manifest.iter() {
+                                if let Some(sha) = &f.sha {
+                                    state
+                                        .sha_cache
+                                        .entry(f.name.clone())
+                                        .or_insert_with(|| sha.clone());
+                                }
+                            }
                             deliver_synthesized_manifest(state, eresult, manifest)
                         }
                         None => {
@@ -787,7 +905,10 @@ pub fn observe_down(
             );
         }
 
-        if id == EMSG_CLIENT_APP_INFO_RESPONSE || id == EMSG_CLIENT_APP_INFO_UPDATE {
+        if id == EMSG_CLIENT_APP_INFO_RESPONSE
+            || id == EMSG_CLIENT_APP_INFO_UPDATE
+            || id == EMSG_CLIENT_APP_INFO_CHANGES
+        {
             state.appinfo_injected_at = None;
             let (_, _, body) = match p::proto(message) {
                 Ok(v) => v,
@@ -796,7 +917,7 @@ pub fn observe_down(
                     return Ok(DownAction::Deliver(message.to_vec()));
                 }
             };
-            // Cache the live UFS section so wake pushes transliterate real values.
+
             if let Ok(bf) = p::fields(&body) {
                 for app_msg in bf.iter().filter(|f| f.number == APPI_APPS_FIELD && f.wire == 2) {
                     let Ok(af) = p::fields(app_msg.value) else { continue };
@@ -808,13 +929,7 @@ pub fn observe_down(
                         if p::uint(&sf, APPI_SECTION_ID_FIELD).ok().flatten() == Some(APPINFO_SECTION_UFS as u64) {
                             if let Some(kv) = p::bytes(&sf, APPI_SECTION_KV_FIELD).ok().flatten().filter(|k| !k.is_empty()) {
                                 state.last_live_appinfo_kv = Some(kv.to_vec());
-                                // VALVE APPINFO STRUCTURAL TAP (2026-12-02):
-                                // the genuine UFS-section KV as TEXT plus
-                                // hex, emitted once when first captured —
-                                // lets us diff savefiles patterns/platforms
-                                // mask/quota against our fallback without
-                                // hand-decoding. (The generic hex dump
-                                // below remains for completeness.)
+
                                 cs_event(
                                     "cloud_sync_appinfo_valve_kv_tap",
                                     json!({
@@ -824,15 +939,7 @@ pub fn observe_down(
                                         "hex": to_hex(kv),
                                     }),
                                 );
-                                // APPINFO FORENSICS (task: why do config resets
-                                // persist?): dump Valve's GENUINE UFS-section KV
-                                // blob in full hex so it can be compared
-                                // field-by-field against the synthesized
-                                // appinfo_kv_blob_for_app fallback. Expect
-                                // deltas in: savefiles patterns/roots, the
-                                // platforms mask bits, quota/maxnumfiles, and
-                                // any root aliases the era client resolves
-                                // differently than our hand-built blob assumes.
+
                                 cs_event(
                                     "cloud_sync_appinfo_kv_dump",
                                     json!({
@@ -861,7 +968,6 @@ pub fn observe_down(
         Ok(DownAction::Deliver(message.to_vec()))
 }
 
-/// Parse a CCloud_EnumerateUserFiles_Response body.
 fn parse_cloud_enumerate(body: &[u8]) -> io::Result<Option<Vec<CloudFile>>> {
     let fields = p::fields(body)?;
     let mut files = Vec::new();
@@ -878,15 +984,36 @@ fn parse_cloud_enumerate(body: &[u8]) -> io::Result<Option<Vec<CloudFile>>> {
             let stamp = p::uint(&uf, CLOUD_USERFILE_TIMESTAMP_FIELD)?.unwrap_or(0);
             let url = p::bytes(&uf, CLOUD_USERFILE_URL_FIELD)?
             .and_then(|b| String::from_utf8(b.to_vec()).ok());
-            // VALVE'S OWN DIGEST (CCloud_UserFile.file_sha, field 10):
-            // hex-string SHA-1 of the cloud copy. Ground truth for the
-            // manifest — no CDN re-hash can supersede it.
+
             let enumerate_sha = p::bytes(&uf, CLOUD_USERFILE_SHA_FIELD)
             .ok()
             .flatten()
             .and_then(|b| String::from_utf8(b.to_vec()).ok())
             .map(|s| super::sync_helpers::hex_to_bytes(&s))
             .filter(|b| b.len() == 20);
+
+            let mut recognized_bits: u32 = 0;
+            let mut saw_platform_string = false;
+            let mut saw_unrecognized = false;
+            for pf in uf.iter().filter(|f| f.number == CLOUD_USERFILE_PLATFORMS_FIELD && f.wire == 2) {
+                let s = String::from_utf8(pf.value.to_vec()).unwrap_or_default();
+                if s.is_empty() {
+                    saw_unrecognized = true;
+                    continue;
+                }
+                saw_platform_string = true;
+                match s.as_str() {
+                    "Windows" => recognized_bits |= PLATFORM_WINDOWS,
+                    "MacOS" | "macOS" => recognized_bits |= PLATFORM_OSX,
+                    "Linux" => recognized_bits |= PLATFORM_LINUX,
+                    _ => saw_unrecognized = true,
+                }
+            }
+            let platforms = if saw_platform_string && !saw_unrecognized {
+                recognized_bits
+            } else {
+                PLATFORMS_ALL
+            };
             files.push(CloudFile {
                 name,
                 size,
@@ -894,23 +1021,13 @@ fn parse_cloud_enumerate(body: &[u8]) -> io::Result<Option<Vec<CloudFile>>> {
                 time_stamp: stamp,
                 explicit_delete: false,
                 url,
+                platforms,
             });
         }
     }
     Ok(Some(files))
 }
 
-// ---------------------------------------------------------------------------
-// Manifest translation: CDN sha-fill + stateless back-translation.
-// ---------------------------------------------------------------------------
-
-/// SHA-FILL from signed CDN URLs (failures contained per-file): for each
-/// entry lacking a sha but carrying a URL, fetch the bytes (tokenless,
-/// https-only, cdn.steamusercontent.com-pinned, size-bounded, 5s timeout
-/// — sync_download::fetch_sha1) and record SHA-1 of the cloud copy. A
-/// fetch miss leaves the entry sha-less with an event — never hold the
-/// 5207 hostage to the CDN. Runs BEFORE the merge so the cloud-vs-local
-/// SHA1 comparison (below) has the cloud digests in hand.
 fn fill_shas_from_cdn(files: &mut [CloudFile]) {
     for f in files.iter_mut() {
         if f.sha.is_some() {
@@ -935,23 +1052,69 @@ fn fill_shas_from_cdn(files: &mut [CloudFile]) {
     }
 }
 
-/// The console-facing manifest assembly, run once per successful enumerate.
+fn parse_sha1_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() != 40 {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(20);
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
 fn deliver_synthesized_manifest(
     state: &mut CloudSyncState,
     _upstream_eresult: u64,
-    manifest: Vec<CloudFile>,
+    mut manifest: Vec<CloudFile>,
 ) -> io::Result<DownAction> {
+
+    {
+        let enumerated: std::collections::HashSet<&str> =
+            manifest.iter().map(|f| f.name.as_str()).collect();
+        let known = super::sync_known_registry::load_all();
+        let mut preserved: Vec<CloudFile> = Vec::new();
+        for k in &known {
+            let present_under_either = enumerated.contains(k.masked_name.as_str())
+                || enumerated.contains(k.era_name.as_str());
+            if present_under_either {
+                continue;
+            }
+            if state.pending_deletes.contains(&k.masked_name) {
+                continue;
+            }
+            let sha = parse_sha1_hex(&k.sha1_hex);
+            preserved.push(CloudFile {
+                name: k.era_name.clone(),
+                size: k.size,
+                sha,
+                time_stamp: k.declared_ts.unwrap_or(0),
+                explicit_delete: false,
+                url: None,
+                platforms: PLATFORMS_ALL,
+            });
+        }
+        if !preserved.is_empty() {
+            super::sync_tap::cs_event(
+                "cloud_sync_manifest_preserved_files",
+                serde_json::json!({
+                    "count": preserved.len(),
+                    "names": preserved.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+                    "reason": "absent_from_modern_enumerate_but_console_declared",
+                }),
+            );
+        }
+
+        let mut union_manifest = manifest;
+        union_manifest.extend(preserved);
+        manifest = union_manifest;
+    }
     state.valve_files = manifest.clone();
     let remote_total = manifest.len();
 
-    // DELETE PROPAGATION (2026-12-02, proto-verified): era UFS syncs
-    // deletes via is_explicit_delete tombstones in the manifest
-    // (GetFileListForAppResponse.File field 6). Once the console has
-    // declared a delete (5219), the file must be suppressed from all
-    // future manifests — otherwise it back-translates from the Valve
-    // enumerate forever, the console re-deletes it every session, and
-    // deletion never converges. Drop tombstoned names here, before the
-    // back-translation pass can resurrect them.
     let tombstoned: Vec<String> = state.pending_deletes.clone();
     let valve_files: Vec<CloudFile> = state
     .valve_files
@@ -960,55 +1123,52 @@ fn deliver_synthesized_manifest(
     .cloned()
     .collect();
 
-    // STATELESS TRANSLATION (2026-12-02): the 5207 is a faithful 1:1
-    // translation of Valve's enumerate. The era client is the sync engine —
-    // it compares manifest SHAs/timestamps against its LIVE local files and
-    // decides downloads (5210) and uploads itself. The bridge has no local
-    // store, no opinions, no fabricated entries: Valve's bytes and digests
-    // pass through with only deterministic name back-translation.
-    // Tombstones are the sole per-session overlay: a file the console
-    // deleted moments ago must not reappear in THIS session's manifest
-    // while the Cloud.Delete round-trip is still in flight.
+    let mut mask_pairs: Vec<(String, String)> = Vec::new();
     let mut translated: Vec<CloudFile> = valve_files
     .iter()
     .filter_map(|f| {
-        // Our own committed PS3-half uploads (.ps3sav/.ps3cfg) are
-        // back-translated to era names so the console sees its native
-        // save set; everything else (PC files, configs) passes through
-        // under Valve's own name — the client filters by its appinfo
-        // savefiles patterns, which is the era-verified behavior.
-        // Unknown steamid => no ownership proof => pass through unchanged.
+
         let era = state
             .hdr_steamid
             .and_then(|steamid| back_translate_masked_name(f.name.as_str(), steamid));
+        let era_written = era.is_some();
+
+        if let Some(era_name) = &era {
+            mask_pairs.push((era_name.clone(), f.name.clone()));
+        }
         let name = era.unwrap_or_else(|| f.name.clone());
+
+        let authored_ts = era_written
+            .then(|| state.authored_upload_ts(&f.name))
+            .flatten();
+        if let Some(console_ts) = authored_ts {
+            let skew = f.time_stamp.abs_diff(console_ts);
+            if skew > super::sync_stamp_ledger::CLOCK_SKEW_REPORT_SECS {
+                cs_event(
+                    "clock_skew_detected",
+                    json!({
+                        "masked_name": f.name,
+                        "console_declared_ts": console_ts,
+                        "valve_stored_ts": f.time_stamp,
+                        "skew_secs": skew,
+                        "note": "replay latency or console/Valve clock divergence",
+                    }),
+                );
+            }
+        }
         Some(CloudFile {
             name,
             size: f.size,
             sha: f.sha.clone(),
-            time_stamp: f.time_stamp,
+            time_stamp: authored_ts.unwrap_or(f.time_stamp),
             explicit_delete: false,
             url: f.url.clone(),
+            platforms: f.platforms,
         })
     })
     .filter(|f| !tombstoned.contains(&f.name))
     .collect();
 
-    // DUPLICATE-TWIN SUPPRESSION (2026-12-02, capture 22:39): the audit
-    // shows the same save twice in one 5207 — once era-named
-    // (000000006b102a77.sav, back-translated) and once still masked
-    // (%GameInstall%portal2/SAVE/76560000000000001/000000006b102a77
-    // .ps3sav). Root cause: Valve's enumerate lists BOTH the era-named
-    // copy (created through our bridge earlier today) AND the masked
-    // name our own uploads register — but the earlier name (the
-    // capital-W Windows tags from this afternoon's session) doesn't
-    // match against lowercase "windows" on overwrite Begins, so the
-    // flow worked all afternoon for fresh names only. The era client
-    // reconciles 1:1 by name: a masked twin it cannot own is noise
-    // that fouls the SHA/timestamp comparison. Drop the masked twin
-    // whenever its era back-translation exists in this manifest.
-    // (TWIN-DROP fix uses an OWNED name set: borrowing `translated`
-    // immutably while retaining mutably is E0502; String set avoids it.)
     let era_names: std::collections::HashSet<String> =
     translated.iter().map(|f| f.name.clone()).collect();
     let before_twin_drop = translated.len();
@@ -1026,10 +1186,21 @@ fn deliver_synthesized_manifest(
         );
     }
 
-    // SHA-fill (manifest fidelity, not policy): Valve's own file_sha where
-    // present, tokenless CDN fetch otherwise — the client cannot reconcile
-    // sha-less entries, so fill everything fillable before delivery.
     fill_shas_from_cdn(&mut translated);
+
+    for f in translated.iter() {
+        let Some(sha) = &f.sha else { continue };
+        state
+            .sha_cache
+            .entry(f.name.clone())
+            .or_insert_with(|| sha.clone());
+        if let Some(masked) = mask_pairs.iter().find(|(m, _)| m == &f.name).map(|(_, d)| d) {
+            state
+            .sha_cache
+            .entry(masked.clone())
+            .or_insert_with(|| sha.clone());
+        }
+    }
 
     cs_event(
         "cloud_sync_manifest_translated",
@@ -1043,20 +1214,31 @@ fn deliver_synthesized_manifest(
 
     let manifest = translated;
     if manifest.is_empty() {
+
+        cs_event(
+            "ok_empty_manifest_answered",
+            json!({
+                "enumerate_eresult": state.last_enumerate_eresult,
+                "valve_files_n": remote_total,
+                "ps3_half_n": manifest.len(),
+            }),
+        );
         cs_event(
             "cloud_sync_manifest_ps3_half_empty",
             json!({
                 "remote_files": remote_total,
-                "answer": if state.policy.ok_empty_manifest { "ok_empty" } else { "busy_via_guard" },
+                "answer": if state.policy.ok_empty_manifest && state.enumerate_completed_ok { "ok_empty" } else { "busy_via_guard" },
             }),
         );
     }
 
-    let eresult = if manifest.is_empty() && state.policy.ok_empty_manifest {
+    let ok_empty_allowed =
+        manifest.is_empty() && state.policy.ok_empty_manifest && state.enumerate_completed_ok;
+    let eresult = if ok_empty_allowed {
         cs_event("cloud_sync_manifest_ok_empty", json!({}));
         ERESULT_OK
     } else {
-        match guard_empty_manifest(&manifest, &state.policy) {
+        match guard_empty_manifest(&manifest, &state.policy, state.enumerate_completed_ok) {
             Some(e) => e,
             None => ERESULT_OK,
         }
@@ -1101,10 +1283,6 @@ fn deliver_synthesized_manifest(
     Ok(DownAction::Respond(frame))
 }
 
-// ---------------------------------------------------------------------------
-// Harvest — the unilateral upload trigger (once per session, PS3 half empty).
-// ---------------------------------------------------------------------------
-
 fn arm_harvest(state: &mut CloudSyncState) {
     if !state.policy.harvest_upload || ps3_half_populated(state) {
         return;
@@ -1138,7 +1316,7 @@ fn arm_harvest(state: &mut CloudSyncState) {
         json!({"jobs": jobs.len()}),
     );
     state.upload_queue.push_back(UploadJob {
-        masked_name: "__harvest_fetch__".to_string(), // sentinel
+        masked_name: "__harvest_fetch__".to_string(),
         sha_hex: String::new(),
         payload: Vec::new(),
         kind: "harvest_fetch",
@@ -1171,6 +1349,8 @@ pub fn pump_harvest(state: &mut CloudSyncState) {
             cs_event("cloud_sync_harvest_failed", json!({"masked_name": masked, "stage": "fetch"}));
             continue;
         };
+
+        file_content_tap(&masked, &bytes);
         state.upload_queue.push_back(UploadJob {
             masked_name: masked.clone(),
             sha_hex: to_hex(&sha1_bytes(&bytes)),
@@ -1184,11 +1364,64 @@ pub fn pump_harvest(state: &mut CloudSyncState) {
             "cloud_sync_harvest_begin_queued",
             json!({"masked_name": masked, "source_leaf": leaf, "size": size}),
         );
-        break; // one real job per tick
+        break;
     }
 }
 
-/// Unsolicited era-valid 5211 per harvested file (post-commit notify).
+const CONTENT_TAP_MAX: usize = 4096;
+
+pub(crate) fn file_content_tap(masked_name: &str, bytes: &[u8]) {
+
+    let head = &bytes[..bytes.len().min(512)];
+    let printable = head.iter().filter(|b| {
+        let c = **b;
+        c == 0x0a || c == 0x0d || c == 0x09 || (0x20..0x7f).contains(&c)
+    }).count();
+    let text_shaped = !head.is_empty() && printable * 10 >= head.len() * 7;
+
+    let head_hex = to_hex(&bytes[..bytes.len().min(64)]);
+    let mut body = serde_json::Map::new();
+    body.insert("name".into(), json!(masked_name));
+    body.insert("bytes".into(), json!(bytes.len()));
+    body.insert("sha1".into(), json!(to_hex(&sha1_bytes(bytes))));
+    body.insert("head_hex".into(), json!(head_hex));
+    if text_shaped {
+
+        let mut strings: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut budget = CONTENT_TAP_MAX;
+        for &b in bytes {
+            if b == 0x0a || b == 0x0d {
+                b' ';
+            }
+            let ch = b as char;
+            if (0x20..0x7f).contains(&b) || b == 0x09 {
+                cur.push(ch);
+            } else {
+                if cur.len() >= 4 {
+                    let t = cur.trim().to_string();
+                    if !t.is_empty() {
+                        budget = budget.saturating_sub(t.len() + 1);
+                        if budget > 0 {
+                            strings.push(t);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                cur.clear();
+            }
+        }
+        if cur.len() >= 4 && budget > 0 {
+            strings.push(cur.trim().to_string());
+        }
+        body.insert("text".into(), json!(strings.join("\n")));
+    } else {
+        body.insert("binary".into(), json!(true));
+    }
+    super::sync_tap::cs_event("cloud_sync_file_content_tap", serde_json::Value::Object(body));
+}
+
 pub(crate) fn harvest_notify_push(state: &mut CloudSyncState) {
     if state.harvest_done.is_empty() {
         return;
@@ -1205,6 +1438,8 @@ pub(crate) fn harvest_notify_push(state: &mut CloudSyncState) {
             .unwrap_or(0),
             explicit_delete: false,
             url: None,
+
+            platforms: PLATFORM_PS3,
         };
         let sha = sha1;
         let frame = build_frame_5211(state, &f, &sha);
@@ -1215,10 +1450,6 @@ pub(crate) fn harvest_notify_push(state: &mut CloudSyncState) {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Session pushes: 850 token mint, 880 server list, 783 CM list, 5501 splice.
-// ---------------------------------------------------------------------------
 
 fn splice_5501_ufs_available(message: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let (id, header, body) = p::proto(message)?;
@@ -1261,8 +1492,6 @@ pub fn ufs_availability_push_frame(
     Some(frame)
 }
 
-/// Mint the AM session token once per CM session (850 the modern CM never
-/// sends to this client presentation).
 pub fn session_token_frame(
     state: &mut CloudSyncState,
     steamid: u64,
@@ -1293,7 +1522,6 @@ fn build_frame_850(steamid: u64, session: u32, token: u64) -> Vec<u8> {
     p::message(EMSG_CLIENT_SESSION_TOKEN, &header, &body)
 }
 
-/// The AM session token minted this session (None until the 850 is built).
 pub fn minted_am_session_token(state: &CloudSyncState) -> Option<u64> {
     state.ufs_session_token
 }
@@ -1372,10 +1600,6 @@ fn build_frame_783(steamid: u64, session: u32, servers: &[(u32, u16)]) -> Vec<u8
     p::message(EMSG_CLIENT_CM_LIST, &header, &body)
 }
 
-// ---------------------------------------------------------------------------
-// Silence checks + wake push.
-// ---------------------------------------------------------------------------
-
 pub fn check_silence(state: &mut CloudSyncState) {
     if let Some(started) = state.awaiting_since {
         if !state.unanswered_logged && started.elapsed() > UFS_REPLY_TIMEOUT {
@@ -1415,14 +1639,13 @@ pub fn check_wake(state: &mut CloudSyncState) {
         return;
     }
     state.wake_pushes_done += 1;
-    let change_number = state.session_started_at.elapsed().as_secs() + 100
-    + u64::from(state.wake_pushes_done);
+
+    let change_number = state.next_wake_change_number();
+    if let Some(steamid) = state.hdr_steamid {
+        super::sync_stamp_ledger::store_change_number(steamid, change_number);
+    }
     let frame = appinfo_update_frame(state, change_number);
-    // APPINFO PUSH TAP (2026-12-02): full hex of the 841 we relay to the
-    // console + WHICH kv source it carries, so captures distinguish
-    // Valve's genuine UFS section (source=valve_live) from our synthetic
-    // fallback (source=fallback_synthetic) without hand-decoding the
-    // truncated generic head_hex tap.
+
     cs_event(
         "cloud_sync_appinfo_push_tap",
         json!({
@@ -1434,7 +1657,7 @@ pub fn check_wake(state: &mut CloudSyncState) {
             "hex": to_hex(&frame),
         }),
     );
-    tap_payload("client", EMSG_CLIENT_APP_INFO_RESPONSE, &frame);
+    tap_payload("client", EMSG_CLIENT_APP_INFO_CHANGES, &frame);
     state.pending_console_frames.push(frame);
     cs_event(
         "cloud_sync_wake_push",
@@ -1447,13 +1670,19 @@ pub fn check_wake(state: &mut CloudSyncState) {
 }
 
 fn appinfo_update_frame(state: &CloudSyncState, change_number: u64) -> Vec<u8> {
-    let kv = state
-    .last_live_appinfo_kv
-    .clone()
-    .unwrap_or_else(|| appinfo_kv_blob_for_app(APP_PORTAL2));
-    build_frame_841(state, change_number, APPINFO_SECTION_UFS, &kv)
+
+    let mut body: Vec<u8> = Vec::new();
+    p::vi(APPI_CHANGE_NUMBER_FIELD, change_number, &mut body);
+
+    p::vi(APPI_FORCE_FULL_UPDATE_FIELD, 0, &mut body);
+    p::vi(APPI_APP_IDS_FIELD, APP_PORTAL2 as u64, &mut body);
+
+    let mut header: Vec<u8> = Vec::new();
+    push_identity_header(state, &mut header);
+    p::message(EMSG_CLIENT_APP_INFO_CHANGES, &header, &body)
 }
 
+#[allow(dead_code)]
 fn build_frame_841(
     state: &CloudSyncState,
     change_number: u64,
@@ -1477,14 +1706,6 @@ fn build_frame_841(
     p::message(EMSG_CLIENT_APP_INFO_RESPONSE, &header, &body)
 }
 
-/// Hand-built ufs/cloud config section for Portal 2 (offline FALLBACK only;
-/// observe_down caches the console's own live UFS section).
-// PLAN B (2026-12-02): the cfg/*.cfg pattern is REMOVED. Captures show
-// the era PS3 client never uploads configs (only SAVE/*.sav, ever), so
-// registering the pattern only taught the game's Auto-Cloud to expect
-// a cloud config — which never materialized, and the reconciliation on
-// every boot fell back to defaults. Without the pattern the game
-// treats cfg/*.cfg as purely local and stops resetting it.
 pub fn appinfo_kv_blob_for_app(_app: u32) -> Vec<u8> {
     let kv: &str = r#""620"
     {
@@ -1509,14 +1730,11 @@ pub fn appinfo_kv_blob_for_app(_app: u32) -> Vec<u8> {
     kv.as_bytes().to_vec()
 }
 
-/// RETIRED 840 appinfo probe: stub kept so gateway call sites compile; the
-/// console's own healthy PICS session made it redundant.
 pub fn appinfo_probe_frame(state: &mut CloudSyncState) -> Option<Vec<u8>> {
     let _ = state;
     None
 }
 
-/// Facade re-export for gateway compatibility (dropped features trimmed).
 pub fn summary(state: &CloudSyncState) -> serde_json::Value {
     json!({
         "phase": format!("{:?}", state.phase),
@@ -1534,8 +1752,455 @@ pub fn summary(state: &CloudSyncState) -> serde_json::Value {
     })
 }
 
-// Re-exports so gateway.rs / main.rs keep compiling against the engine's
-// single entry module (sync_core); no module outside the sync_* family is
-// expected to reference sync_state/sync_upload directly.
+#[cfg(test)]
+mod step2_tests {
 
-// Module-level coordination exports (see sync_core for startup wiring).
+    use super::*;
+
+    fn armed_policy(ok_empty: bool) -> CloudSyncPolicy {
+        CloudSyncPolicy {
+            armed: true,
+            empty_manifest_guard: true,
+            synthesize_on_silence: true,
+            ok_empty_manifest: ok_empty,
+
+            wake_push: true,
+            ..CloudSyncPolicy::default()
+        }
+    }
+
+    fn frame(id: u32, header_fields: &[(u32, u64)], body: &[u8]) -> Vec<u8> {
+        let mut h = Vec::new();
+        for (n, v) in header_fields {
+            if *n == HDR_STEAMID_FIELD {
+                p::fixed64(*n, *v, &mut h);
+            } else {
+                p::vi(*n, *v, &mut h);
+            }
+        }
+        p::message(id, &h, body)
+    }
+
+    fn ereply(id: u32, jobid_target: u64, eresult: u64, body: &[u8]) -> Vec<u8> {
+        frame(
+            id,
+            &[(HDR_JOBID_TARGET_FIELD, jobid_target), (HDR_ERESULT_FIELD, eresult)],
+            body,
+        )
+    }
+
+    fn request_manifest(state: &mut CloudSyncState, jobid: u64) {
+        let msg = frame(
+            EMSG_UFS_GET_FILE_LIST_FOR_APP,
+            &[
+                (HDR_STEAMID_FIELD, 0x0110_0001_2345_6789),
+                (HDR_SESSION_FIELD, 77),
+                (HDR_JOBID_SOURCE_FIELD, jobid),
+            ],
+            &[],
+        );
+        let action = observe_up(EMSG_UFS_GET_FILE_LIST_FOR_APP, &msg, state)
+            .unwrap()
+            .expect("5206 must produce an action");
+        assert!(
+            matches!(action, UpAction::Inject(_)),
+            "armed+synthesize must inject the enumerate, got {action:?}"
+        );
+        assert!(state.pending_cm_jobid.is_some());
+    }
+
+    fn reply_eresult_of(respond_frame: &[u8]) -> u64 {
+        let (_, header, _) = p::proto(respond_frame).unwrap();
+        let hf = p::fields(header).unwrap();
+        p::uint(&hf, HDR_ERESULT_FIELD).unwrap().unwrap()
+    }
+
+    #[test]
+    fn non_ok_enumerate_answers_busy_never_ok_empty() {
+        let mut state = CloudSyncState::new(armed_policy(true));
+        request_manifest(&mut state, 1000);
+        let Some(job) = state.pending_cm_jobid else {
+            panic!("enumerate must be in flight");
+        };
+
+        let reply = ereply(EMSG_SERVICE_METHOD_RESPONSE, job, ERESULT_FAIL as u64, &[]);
+        let action = observe_down(EMSG_SERVICE_METHOD_RESPONSE, &reply, &mut state).unwrap();
+        match action {
+            DownAction::Respond(f) => {
+                assert_eq!(reply_eresult_of(&f), ERESULT_BUSY as u64);
+                assert_eq!(p::id(&f).unwrap(), EMSG_UFS_GET_FILE_LIST_FOR_APP_RESPONSE);
+                assert_eq!(state.phase, Phase::GuardTripped);
+                assert!(!state.enumerate_completed_ok);
+            }
+            other => panic!("non-OK enumerate must Respond(Busy 5207), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ok_empty_enumerate_grounded_gets_ok_empty_answer() {
+
+        let mut state = CloudSyncState::new(armed_policy(true));
+        request_manifest(&mut state, 2000);
+        let job = state.pending_cm_jobid.unwrap();
+
+        let reply = ereply(EMSG_SERVICE_METHOD_RESPONSE, job, ERESULT_OK as u64, &[]);
+        let action = observe_down(EMSG_SERVICE_METHOD_RESPONSE, &reply, &mut state).unwrap();
+        match action {
+            DownAction::Respond(f) => {
+                assert_eq!(reply_eresult_of(&f), ERESULT_OK as u64);
+                assert!(state.enumerate_completed_ok);
+                assert!(state.last_manifest.is_empty());
+            }
+            other => panic!("grounded OK-empty enumerate must Respond(OK 5207), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ok_empty_enumerate_ungrounded_stays_busy() {
+
+        let mut state = CloudSyncState::new(armed_policy(false));
+        request_manifest(&mut state, 3000);
+        let job = state.pending_cm_jobid.unwrap();
+        let reply = ereply(EMSG_SERVICE_METHOD_RESPONSE, job, ERESULT_OK as u64, &[]);
+        let action = observe_down(EMSG_SERVICE_METHOD_RESPONSE, &reply, &mut state).unwrap();
+        match action {
+            DownAction::Respond(f) => {
+                assert_eq!(reply_eresult_of(&f), ERESULT_BUSY as u64);
+                assert!(state.enumerate_completed_ok);
+            }
+            other => panic!("shielded empty manifest must Respond(Busy 5207), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn download_before_enumerate_answers_busy_not_filenotfound() {
+        let mut state = CloudSyncState::new(armed_policy(true));
+        state.hdr_steamid = Some(0x0110_0001_2345_6789);
+        let body = {
+            let mut b = Vec::new();
+            p::vi(DL_REQ_APP_ID_FIELD, APP_PORTAL2 as u64, &mut b);
+            p::bin(DL_REQ_FILE_NAME_FIELD, b"SAVE/123/x.sav", &mut b);
+            b
+        };
+        let msg = frame(
+            EMSG_UFS_DOWNLOAD_REQUEST,
+            &[(HDR_JOBID_SOURCE_FIELD, 9001)],
+            &body,
+        );
+        let action = observe_up(EMSG_UFS_DOWNLOAD_REQUEST, &msg, &mut state)
+            .unwrap()
+            .expect("5210 must be answered");
+        match action {
+            UpAction::Respond(f) => {
+                assert_eq!(p::id(&f).unwrap(), EMSG_UFS_DOWNLOAD_RESPONSE);
+                assert_eq!(
+                    reply_eresult_of(&f),
+                    ERESULT_BUSY as u64,
+                    "pre-enumerate 5210 must answer Busy, never FileNotFound"
+                );
+            }
+            other => panic!("pre-enumerate 5210 must Respond(Busy 5211), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_file_info_before_enumerate_answers_busy_not_filenotfound() {
+        let mut state = CloudSyncState::new(armed_policy(true));
+        state.hdr_steamid = Some(0x0110_0001_2345_6789);
+        let body = {
+            let mut b = Vec::new();
+            p::vi(DL_REQ_APP_ID_FIELD, APP_PORTAL2 as u64, &mut b);
+            p::bin(DL_REQ_FILE_NAME_FIELD, b"SAVE/123/x.sav", &mut b);
+            b
+        };
+        let msg = frame(
+            EMSG_UFS_GET_SINGLE_FILE_INFO,
+            &[(HDR_JOBID_SOURCE_FIELD, 9002)],
+            &body,
+        );
+        let action = observe_up(EMSG_UFS_GET_SINGLE_FILE_INFO, &msg, &mut state)
+            .unwrap()
+            .expect("5230 must be answered");
+        match action {
+            UpAction::Respond(f) => {
+                assert_eq!(p::id(&f).unwrap(), EMSG_UFS_GET_SINGLE_FILE_INFO_RESPONSE);
+                assert_eq!(
+                    reply_eresult_of(&f),
+                    ERESULT_BUSY as u64,
+                    "pre-enumerate 5230 must answer Busy, never FileNotFound"
+                );
+            }
+            other => panic!("pre-enumerate 5230 must Respond(Busy 5231), got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod step3_tests {
+
+    use super::*;
+
+    fn temp_ledger(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("p2-step3-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn armed_policy() -> CloudSyncPolicy {
+        CloudSyncPolicy {
+            armed: true,
+            synthesize_on_silence: true,
+
+            wake_push: true,
+            ..CloudSyncPolicy::default()
+        }
+    }
+
+    #[test]
+    fn change_numbers_ascending_within_and_across_sessions() {
+        let _g = super::super::sync_stamp_ledger::STAMP_LEDGER_TEST_LOCK.lock().unwrap();
+        let dir = temp_ledger("cn-asc");
+
+        unsafe { std::env::set_var("P2_SYNC_STAMP_LEDGER", &dir) };
+        let steamid = 0x0110_0001_ABCD_0001u64;
+        let mut s1 = CloudSyncState::new(armed_policy());
+        s1.hdr_steamid = Some(steamid);
+        s1.manifest_delivered_at = Some(Instant::now() - WAKE_PUSH_DELAY);
+        check_wake(&mut s1);
+        s1.manifest_delivered_at = Some(Instant::now() - WAKE_PUSH_SECOND_DELAY);
+        check_wake(&mut s1);
+        let cn1 = s1.change_number_current.unwrap();
+
+        let mut s2 = CloudSyncState::new(armed_policy());
+        s2.hdr_steamid = Some(steamid);
+        s2.manifest_delivered_at = Some(Instant::now() - WAKE_PUSH_DELAY);
+        check_wake(&mut s2);
+        let cn2 = s2.change_number_current.unwrap();
+        assert!(cn2 > cn1, "cross-session change_number must ascend: {cn2} vs {cn1}");
+
+        assert!(super::super::sync_stamp_ledger::load_change_number(steamid).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authored_file_serves_console_declared_ts_not_valve_replay_ts() {
+        let _g = super::super::sync_stamp_ledger::STAMP_LEDGER_TEST_LOCK.lock().unwrap();
+        let dir = temp_ledger("ts-authored");
+
+        unsafe { std::env::set_var("P2_SYNC_STAMP_LEDGER", &dir) };
+        let steamid = 0x0110_0001_ABCD_0002u64;
+
+        let era = "SAVE/123/testfile.sav";
+        let masked = build_masked_filename(steamid, era);
+        let console_ts = 1_700_000_000u64;
+
+        super::super::sync_stamp_ledger::store_upload_ts(steamid, &masked, console_ts);
+
+        let mut state = CloudSyncState::new(armed_policy());
+        state.hdr_steamid = Some(steamid);
+        state.enumerate_completed_ok = true;
+
+        let replay_ts = console_ts + 7_200;
+        state.valve_files = vec![CloudFile {
+            name: masked.clone(),
+            size: 16,
+            sha: None,
+            time_stamp: replay_ts,
+            explicit_delete: false,
+            url: Some("https://cdn.steamusercontent.com/x".into()),
+
+            platforms: PLATFORM_WINDOWS,
+        }];
+
+        let body = {
+            let mut b = Vec::new();
+            p::vi(DL_REQ_APP_ID_FIELD, APP_PORTAL2 as u64, &mut b);
+            p::bin(DL_REQ_FILE_NAME_FIELD, era.as_bytes(), &mut b);
+            b
+        };
+        let hf = [(HDR_STEAMID_FIELD, steamid)];
+        let mut h = Vec::new();
+        for (n, v) in hf {
+            p::fixed64(n, v, &mut h);
+        }
+        let msg = p::message(EMSG_UFS_GET_SINGLE_FILE_INFO, &h, &body);
+        let action = observe_up(EMSG_UFS_GET_SINGLE_FILE_INFO, &msg, &mut state)
+            .unwrap()
+            .expect("5230 must be answered");
+        let UpAction::Respond(frame) = action else {
+            panic!("5230 must Respond, got {action:?}")
+        };
+        let (_, _, resp_body) = p::proto(&frame).unwrap();
+        let bf = p::fields(&resp_body).unwrap();
+        let served_ts = p::uint(&bf, SF_RESP_TIME_STAMP_FIELD).unwrap().unwrap();
+        assert_eq!(
+            served_ts, console_ts,
+            "5231 for a bridge-authored file must serve the console's 5202 declaration"
+        );
+        assert_ne!(served_ts, replay_ts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authored_ts_clamped_to_bridge_now() {
+        let _g = super::super::sync_stamp_ledger::STAMP_LEDGER_TEST_LOCK.lock().unwrap();
+        let dir = temp_ledger("ts-clamp");
+
+        unsafe { std::env::set_var("P2_SYNC_STAMP_LEDGER", &dir) };
+        let steamid = 0x0110_0001_ABCD_0003u64;
+        let masked = "%GameInstall%portal2/SAVE/123/future.ps3sav";
+
+        let future_ts = state_future_now_plus_year();
+        super::super::sync_stamp_ledger::store_upload_ts(steamid, masked, future_ts);
+        let mut state = CloudSyncState::new(armed_policy());
+        state.hdr_steamid = Some(steamid);
+        let served = state.authored_upload_ts(masked).expect("ledgered entry must resolve");
+        assert!(
+            served <= state.bridge_now_secs(),
+            "served ts must never be newer than bridge-now (got {served})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn state_future_now_plus_year() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() + 31_557_600)
+            .unwrap_or(u64::MAX / 2)
+    }
+
+    #[test]
+    fn non_authored_file_keeps_valve_stamp() {
+        let _g = super::super::sync_stamp_ledger::STAMP_LEDGER_TEST_LOCK.lock().unwrap();
+        let dir = temp_ledger("ts-foreign");
+
+        unsafe { std::env::set_var("P2_SYNC_STAMP_LEDGER", &dir) };
+        let steamid = 0x0110_0001_ABCD_0004u64;
+        let masked = "%GameInstall%portal2/SAVE/999/foreign.ps3sav";
+        let mut state = CloudSyncState::new(armed_policy());
+        state.hdr_steamid = Some(steamid);
+        assert_eq!(state.authored_upload_ts(masked), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod step4_platforms_tests {
+
+    use super::*;
+
+    fn armed_policy(ok_empty: bool) -> CloudSyncPolicy {
+        CloudSyncPolicy {
+            armed: true,
+            empty_manifest_guard: true,
+            synthesize_on_silence: true,
+            ok_empty_manifest: ok_empty,
+            ..CloudSyncPolicy::default()
+        }
+    }
+
+    fn frame(id: u32, header_fields: &[(u32, u64)], body: &[u8]) -> Vec<u8> {
+        let mut h = Vec::new();
+        for (n, v) in header_fields {
+            if *n == HDR_STEAMID_FIELD {
+                p::fixed64(*n, *v, &mut h);
+            } else {
+                p::vi(*n, *v, &mut h);
+            }
+        }
+        p::message(id, &h, body)
+    }
+
+    fn enumerate_body(filename: &str, platforms: &[&str]) -> Vec<u8> {
+        let mut uf: Vec<u8> = Vec::new();
+        p::vi(CLOUD_USERFILE_APPID_FIELD, APP_PORTAL2 as u64, &mut uf);
+        put_string_field(&mut uf, CLOUD_USERFILE_FILENAME_FIELD, filename);
+        p::vi(CLOUD_USERFILE_TIMESTAMP_FIELD, 1_700_000_000, &mut uf);
+        p::vi(CLOUD_USERFILE_FILE_SIZE_FIELD, 16, &mut uf);
+        for s in platforms {
+            put_string_field(&mut uf, CLOUD_USERFILE_PLATFORMS_FIELD, s);
+        }
+        let mut body: Vec<u8> = Vec::new();
+        put_bytes_field(&mut body, CLOUD_RESP_FILES_FIELD, &uf);
+        body
+    }
+
+    fn run_manifest_roundtrip(platforms: &[&str]) -> Vec<u8> {
+        let mut state = CloudSyncState::new(armed_policy(false));
+        let req = frame(
+            EMSG_UFS_GET_FILE_LIST_FOR_APP,
+            &[
+                (HDR_STEAMID_FIELD, 0x0110_0001_BEAF_0001),
+                (HDR_SESSION_FIELD, 77),
+                (HDR_JOBID_SOURCE_FIELD, 42_000),
+            ],
+            &[],
+        );
+        let action = observe_up(EMSG_UFS_GET_FILE_LIST_FOR_APP, &req, &mut state)
+            .unwrap()
+            .expect("5206 must produce an action");
+        assert!(matches!(action, UpAction::Inject(_)));
+        let job = state.pending_cm_jobid.expect("enumerate must be in flight");
+        let reply = frame(
+            EMSG_SERVICE_METHOD_RESPONSE,
+            &[
+                (HDR_JOBID_TARGET_FIELD, job),
+                (HDR_ERESULT_FIELD, ERESULT_OK as u64),
+            ],
+            &enumerate_body("000000006b102a77.sav", platforms),
+        );
+        match observe_down(EMSG_SERVICE_METHOD_RESPONSE, &reply, &mut state).unwrap() {
+            DownAction::Respond(f) => {
+                assert_eq!(p::id(&f).unwrap(), EMSG_UFS_GET_FILE_LIST_FOR_APP_RESPONSE);
+                f
+            }
+            other => panic!("OK enumerate must Respond a 5207, got {other:?}"),
+        }
+    }
+
+    fn served_platforms_of(reply_5207: &[u8]) -> u64 {
+        let (_, _, body) = p::proto(reply_5207).unwrap();
+        let bf = p::fields(&body).unwrap();
+        let files: Vec<_> =
+            bf.iter().filter(|f| f.number == UFS_FILES_FIELD && f.wire == 2).collect();
+        assert_eq!(files.len(), 1, "exactly one delivered entry expected");
+        let uf = p::fields(files[0].value).unwrap();
+        p::uint(&uf, UFS_FILE_PLATFORMS_TO_SYNC_FIELD).ok().flatten()
+            .expect("5207 entry must carry the platform mask")
+    }
+
+    #[test]
+    fn windows_tagged_entry_is_widened_with_ps3() {
+
+        let f = run_manifest_roundtrip(&["Windows"]);
+        assert_eq!(
+            served_platforms_of(&f),
+            (PLATFORM_WINDOWS | PLATFORM_PS3) as u64,
+            "Windows-tagged entry must serve Windows|PS3"
+        );
+    }
+
+    #[test]
+    fn recognized_multi_platform_entry_serves_union_with_ps3() {
+        let f = run_manifest_roundtrip(&["Windows", "MacOS", "Linux"]);
+        assert_eq!(
+            served_platforms_of(&f),
+            (PLATFORM_WINDOWS | PLATFORM_OSX | PLATFORM_LINUX | PLATFORM_PS3) as u64
+        );
+    }
+
+    #[test]
+    fn no_platforms_list_serves_all() {
+
+        let f = run_manifest_roundtrip(&[]);
+        assert_eq!(served_platforms_of(&f), PLATFORMS_ALL as u64);
+    }
+
+    #[test]
+    fn unrecognized_platform_string_falls_back_to_all() {
+
+        let f = run_manifest_roundtrip(&["Windows", "Nintendo64"]);
+        assert_eq!(served_platforms_of(&f), PLATFORMS_ALL as u64);
+    }
+}

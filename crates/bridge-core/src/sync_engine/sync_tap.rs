@@ -1,41 +1,19 @@
-// sync_tap.rs — dedicated hex-tap + observability module for the sync engine.
-// Every diagnostic bridge event the sync modules emit funnels through here:
-// hex taps (truncated payload dumps for captured frames), tap counters, the
-// wire-roundtrip audit and the 5207/880 frame audits. Keeping them in one
-// module keeps the transport modules free of logging noise and gives the
-// operator a single place to read capture events.
-
 use crate::protocol as p;
 use crate::gateway::event;
 use super::sync_helpers::to_hex;
 use super::sync_wire::{
     HDR_SESSION_FIELD, HDR_STEAMID_FIELD, SVR_SERVERS_FIELD, SVR_SERVER_IP_FIELD,
     SVR_SERVER_PORT_FIELD, SVR_SERVER_TYPE_FIELD, UFS_FILES_FIELD, UFS_FILE_APP_ID_FIELD,
-    UFS_FILE_NAME_FIELD, UFS_FILE_SHA_FIELD, UFS_FILE_TIME_STAMP_FIELD,
-    UFS_FILE_RAW_FILE_SIZE_FIELD, UFS_MESSAGES,
+    UFS_FILE_NAME_FIELD, UFS_FILE_PLATFORMS_TO_SYNC_FIELD, UFS_FILE_SHA_FIELD,
+    UFS_FILE_TIME_STAMP_FIELD, UFS_FILE_RAW_FILE_SIZE_FIELD, UFS_MESSAGES,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-/// THE event funnel — every sync-module bridge event flows through here so
-/// captures have one unified logging path (tap + audit + state events).
-///
-/// LOG HYGIENE (2026-12-02): a pasted capture leaked (a) full presigned
-/// CDN upload URLs (access ID + signature in query strings), (b) the
-/// SteamID inside masked filenames, (c) the console's LAN address and the
-/// bridge's public IP in the 880 audit and endpoint events. Redact
-/// recursively before emission: values are the *bridge's own operational
-/// logging*, not credentials — the masked forms preserve debuggability
-/// (distinct values stay distinct; shapes stay recognizable) while the
-/// originals never leave the process. SteamIDs embedded in masked_name /
-/// era_name / delete_name paths (…/SAVE/7656…/x.ps3sav) are masked in
-/// place by `redact_embedded_steamids`.
 pub fn cs_event(name: &str, data: serde_json::Value) {
     event(name, redact_value(data));
 }
 
-/// Mask a decimal 17-18-digit SteamID (7656...): keep the first 5 and
-/// last 2 digits so values stay distinct and recognizable as SteamIDs.
 fn redact_steamid_digits(s: &str) -> Option<String> {
     let trimmed = s.trim();
     if trimmed.len() == 17
@@ -51,9 +29,6 @@ fn redact_steamid_digits(s: &str) -> Option<String> {
     None
 }
 
-/// Mask a decimal SteamID run in isolation. Returns None if this slice is
-/// not exactly a 17-digit 7656… value (digit runs longer than 17 must not
-/// have their middle silently eaten).
 fn mask_if_steamid_run(digits: &str) -> Option<String> {
     if digits.len() == 17 && digits.starts_with("7656") {
         return Some(format!("{}…{}", &digits[..5], &digits[digits.len() - 2..]));
@@ -61,11 +36,6 @@ fn mask_if_steamid_run(digits: &str) -> Option<String> {
     None
 }
 
-/// Scan a string for SteamIDs embedded inside larger values — the known gap:
-/// masked_name paths such as `%GameInstall%portal2/SAVE/76560000000000001/…`
-/// carry the account ID as a path segment. Walk ASCII-digit runs; a run of
-/// exactly 17 digits starting with 7656 is masked in place (bounded by
-/// non-digits on both sides so a longer number is left intact).
 fn redact_embedded_steamids(s: &str) -> String {
     if !s.contains("7656") {
         return s.to_string();
@@ -93,37 +63,29 @@ fn redact_embedded_steamids(s: &str) -> String {
     out
 }
 
-/// Length in bytes of the UTF-8 character starting with `first`.
 fn utf8_char_len(first: u8) -> usize {
     match first {
         0x00..=0x7F => 1,
         0xC0..=0xDF => 2,
         0xE0..=0xEF => 3,
         0xF0..=0xF7 => 4,
-        _ => 1, // invalid lead byte: advance by one; input stays unchanged
+        _ => 1,
     }
 }
 
-/// Redact URL query strings (presigned S3/GCS/Azure signatures) and mask
-/// embedded SteamIDs in a string value.
 fn redact_string(s: &str) -> String {
-    // Presigned URLs: keep scheme://host/path, drop everything after '?'
-    // (X-Amz-Signature / GoogleAccessId sig / sig / se+sks / SAS token).
+
     if s.starts_with("https://") || s.starts_with("http://") {
         if let Some((keep, _secret_query)) = s.split_once('?') {
             return format!("{keep}?[REDACTED]");
         }
         return s.to_string();
     }
-    // Long hex strings (frame dumps): leave intact — they are payloads the
-    // operator must field-walk, and contain no credentials by construction
-    // (our writer never puts tokens in frames; the 850 tap masks the token
-    // separately below). Mask SteamIDs appearing as bare digits.
+
     if let Some(masked) = redact_steamid_digits(s) {
         return masked;
     }
-    // Embedded SteamIDs (masked_name paths like …/SAVE/76560000000000001/x):
-    // mask in place so the account ID never leaks in a filename.
+
     redact_embedded_steamids(s)
 }
 
@@ -135,8 +97,7 @@ fn redact_value(v: serde_json::Value) -> serde_json::Value {
         J::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, val) in map {
-                // SteamID-bearing keys are masked wholesale (numbers too):
-                // "steamid", "steamid_creator", or any key containing it.
+
                 if k.contains("steamid") {
                     match val {
                         J::String(s) => {
@@ -156,8 +117,7 @@ fn redact_value(v: serde_json::Value) -> serde_json::Value {
                     }
                     continue;
                 }
-                // IP-bearing keys in the 880/endpoint audits: mask the
-                // address, keep the structure.
+
                 if k.starts_with("ip_as_") || k == "console_peer" || k == "tcp_local_addr" {
                     match val {
                         J::String(s) => {
@@ -169,9 +129,7 @@ fn redact_value(v: serde_json::Value) -> serde_json::Value {
                     }
                     continue;
                 }
-                // Keys whose values are SteamID-bearing names (masked_name,
-                // era_name, delete_name, cloud_name, upstream_name): the
-                // embedded-scan masks the 7656… path segment in place.
+
                 if k.ends_with("_name") || k.ends_with("_names") {
                     if let J::String(s) = val {
                         out.insert(k, J::String(redact_embedded_steamids(&s)));
@@ -186,8 +144,6 @@ fn redact_value(v: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Mask IPv4 in "IP:port" / bare-IP / URL-authority contexts; anything
-/// else passes through the generic string rules.
 fn redact_ip_or_free(s: &str) -> String {
     let ip_part = s
     .split(':')
@@ -196,15 +152,37 @@ fn redact_ip_or_free(s: &str) -> String {
     if ip_part.split('.').count() == 4
     && ip_part.split('.').all(|o| o.parse::<u8>().is_ok())
     {
-        // Keep the first octet (network context) — enough to distinguish
-        // LAN (192.168.x) from public without publishing the full address.
+
         let first = ip_part.split('.').next().unwrap_or("*");
         return s.replace(ip_part, &format!("{first}.x.x.x"));
     }
     redact_string(s)
 }
 
-/// Public alias for cross-crate (gateway/main) callers.
+        #[cfg(target_os = "linux")]
+        pub fn ufs_redirect_status() -> &'static str {
+            let listed = std::process::Command::new("iptables")
+                .args(["-t", "nat", "-S", "PREROUTING"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            if listed
+                .lines()
+                .any(|l| l.contains("REDIRECT") && l.contains("--dport 27056"))
+            {
+                "nat_prerouting_redirect_27056"
+            } else {
+                "absent_console_dial_reaches_valve"
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub fn ufs_redirect_status() -> &'static str {
+
+            "advertise_primary_no_intercept_needed"
+        }
+
 pub fn cs_event_pub(name: &str, data: serde_json::Value) {
     cs_event(name, data);
 }
@@ -213,27 +191,22 @@ fn ip_dotted_be(ip: u64) -> String {
     format!("{}.{}.{}.{}", ip >> 24, (ip >> 16) & 0xff, (ip >> 8) & 0xff, ip & 0xff)
 }
 
-fn ip_dotted_le(ip: u64) -> String {
-    format!("{}.{}.{}.{}", ip & 0xff, (ip >> 8) & 0xff, (ip >> 16) & 0xff, ip >> 24)
-}
-
-/// All UFS-family emsgs get full hex taps.
-pub const HEX_TAP_IDS: [u32; 15] = UFS_MESSAGES;
+pub const HEX_TAP_IDS: [u32; 25] = UFS_MESSAGES;
 const HEX_TAP_HEAD_BYTES: usize = 512;
 
-/// Extra taps that close open questions (was the console disguised-uploading
-/// via friends/DRM msgs? did it consume our 850/880?). Trim freely once the
-/// corresponding question is answered by a capture.
 const EXTRA_HEX_TAP_IDS: &[u32] = &[
-    5514, 751, 850, 147, 5501, 880, 840, 841, 866, 703, 780, 818, 819, 820,
+    5514, 751, 850, 147, 5501, 880, 840, 841, 866, 867, 703, 780, 818, 819, 820,
 821, 5466, 5467, 5480, 5230, 5231, 5210, 5211, 5213, 5214, 815, 857, 858,
 ];
+
+pub fn is_ufs_family(id: u32) -> bool {
+    UFS_MESSAGES.contains(&id)
+}
 
 fn is_hex_tapped(id: u32) -> bool {
     HEX_TAP_IDS.contains(&id) || EXTRA_HEX_TAP_IDS.contains(&id)
 }
 
-/// Hex tap: truncated head dump + sha256 of the full frame, direction-tagged.
 pub fn tap_payload(direction: &str, id: u32, message: &[u8]) {
     if !is_hex_tapped(id) {
         return;
@@ -254,7 +227,22 @@ pub fn tap_payload(direction: &str, id: u32, message: &[u8]) {
     );
 }
 
-/// Coarse per-frame tap (emsg + byte count) for the UFS family.
+pub fn tap_raw(context: &str, bytes: &[u8]) {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let head = &bytes[..bytes.len().min(HEX_TAP_HEAD_BYTES)];
+    cs_event(
+        "cloud_sync_raw_tap",
+        json!({
+            "context": context,
+            "bytes": bytes.len(),
+            "sha256": to_hex(&digest),
+            "head_hex": to_hex(head),
+        }),
+    );
+}
+
 pub fn cloud_sync_tap(direction: &str, id: u32, bytes: usize) {
     if UFS_MESSAGES.contains(&id) {
         cs_event(
@@ -264,9 +252,6 @@ pub fn cloud_sync_tap(direction: &str, id: u32, bytes: usize) {
     }
 }
 
-/// Generic wire round-trip proof: rebuilds ANY era frame from its parsed
-/// fields with our serializer and byte-compares. Identical output on the
-/// console's 5206 (and 5514) = writer-dialect parity.
 pub fn audit_wire_roundtrip(direction: &str, id: u32, message: &[u8]) {
     use super::sync_helpers::{put_tag, put_uvarint};
     let mut out = Vec::with_capacity(message.len());
@@ -292,8 +277,6 @@ pub fn audit_wire_roundtrip(direction: &str, id: u32, message: &[u8]) {
     }
 }
 
-/// Decode our own synthesized 5207 as delivered, proving it is parsable and
-/// jobid/identity-echoed before the console ever sees it.
 pub fn audit_frame_5207(frame: &[u8], state: &super::sync_state::CloudSyncState) {
     let Ok((_id, header, body)) = p::proto(frame) else {
         cs_event("cloud_sync_5207_audit", json!({"error": "unparsable"}));
@@ -317,6 +300,9 @@ pub fn audit_frame_5207(frame: &[u8], state: &super::sync_state::CloudSyncState)
             "ts": p::uint(&uf, UFS_FILE_TIME_STAMP_FIELD).ok().flatten().unwrap_or(0),
             "size": p::uint(&uf, UFS_FILE_RAW_FILE_SIZE_FIELD).ok().flatten().unwrap_or(0),
             "sha_len": sha_len,
+
+            "platforms": p::uint(&uf, UFS_FILE_PLATFORMS_TO_SYNC_FIELD)
+                .ok().flatten().unwrap_or(0),
         }));
     }
     cs_event("cloud_sync_5207_audit", json!({
@@ -330,9 +316,6 @@ pub fn audit_frame_5207(frame: &[u8], state: &super::sync_state::CloudSyncState)
     }));
 }
 
-/// Decode our synthesized 880 as delivered — proves parsability and rides
-/// both IP byte-order readings (a wrong-address dial looks identical to
-/// no dial from our side).
 pub fn audit_frame_880(frame: &[u8]) {
     let Ok((_, header, body)) = p::proto(frame) else {
         cs_event("cloud_sync_880_audit", json!({"error": "unparsable_frame"}));
@@ -364,7 +347,7 @@ pub fn audit_frame_880(frame: &[u8]) {
         entries.push(json!({
             "server_type": stype,
             "ip_as_big_endian": ip_dotted_be(sip),
-            "ip_as_little_endian": ip_dotted_le(sip),
+            "ip_hex": format!("{sip:08x}"),
             "port": sport,
             "is_ufs": stype == 21,
         }));
@@ -395,14 +378,14 @@ mod tests {
 
     #[test]
     fn longer_digit_run_is_left_intact() {
-        // 18 digits: not a SteamID-shaped isolated run — must not eat middle.
+
         let s = "765600000000000011";
         assert_eq!(redact_embedded_steamids(s), s);
     }
 
     #[test]
     fn embedded_longer_run_not_masked() {
-        let s = "job/7656000000000000199/save.bin"; // 19 digits
+        let s = "job/7656000000000000199/save.bin";
         assert_eq!(redact_embedded_steamids(s), s);
     }
 

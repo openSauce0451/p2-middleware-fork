@@ -1,23 +1,6 @@
-// sync_upload.rs — both halves of the upload path:
-//   1. Relay leg (console -> bridge, port 27056): the era UFS broker consuming
-//      5213/5202/5204/5205/5251 and answering 5214/5203/5205(server->client!)
-//      /5252. GR3 admission recovers raw bytes from the era compressed stream
-//      (single-entry ZIP / bare zlib / raw — SHA-1 anchored against the 5202's
-//      sha_file).
-//   2. CM leg (bridge -> Steam Cloud): the Begin -> CDN PUT -> Commit machine
-//      replaying admitted console bytes into Valve's modern cloud.
-//
-// ERA PROTOCOL FACTS (verified: era_ufsclient.cs + era_ufs_proto.txt):
-//   * The client deflates the file, streams 10,240-byte chunks of the
-//     COMPRESSED stream; file_start indexes that stream.
-//   * 5205 UploadFileFinished is SERVER->CLIENT: the client waits for our ack
-//     before it will send the 5251 commit. Missing it = the 122,880-byte
-//     deadlocks of every capture before 2026-12-01.
-//   * sha_file (5202 field 4) = SHA-1 of the RAW bytes — the ground truth.
-
 use crate::protocol as p;
 use super::sync_helpers::{
-    build_masked_filename, cs_event, masked_filename_is_canonical, mint_local_jobid,
+    build_masked_filename, cs_event, hex_to_bytes, masked_filename_is_canonical, mint_local_jobid,
     put_bytes_field, put_string_field, recover_raw_bytes, session_varint, sha1_bytes,
     to_hex,
 };
@@ -26,13 +9,6 @@ use super::sync_wire::*;
 use serde_json::json;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// ---------------------------------------------------------------------------
-// AdmittedUpload — the STATELESS admission record (2026-12-02 refactor).
-// Replaces the old disk-backed StoreEntry: the recovered RAW bytes live in
-// RAM only, ride the replay queue (pending_replay_jobs), and die with the
-// session. Valve's cloud is the only persistent memory; once the replay
-// commits, the next enumerate is the authoritative record.
-// ---------------------------------------------------------------------------
 #[derive(Clone, Debug)]
 pub struct AdmittedUpload {
     pub era_name: String,
@@ -40,36 +16,29 @@ pub struct AdmittedUpload {
     pub app: u32,
     pub size: u32,
     pub sha1: Vec<u8>,
-    /// RAW file bytes — replay payload, RAM-resident, never written to disk.
-    pub raw: Vec<u8>,
-}
 
-// ---------------------------------------------------------------------------
-// Relay-side broker types.
-// ---------------------------------------------------------------------------
+    pub raw: Vec<u8>,
+
+    pub declared_ts: Option<u64>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct UploadTicket {
     pub era_name: String,
     pub app: u32,
-    /// Compressed-stream bytes staged so far (5204 file_start domain),
-    /// RAM-RESIDENT (stateless bridge: no disk staging, ever).
-    /// `staged.len() as u64 == bytes_written` is maintained as an invariant;
-    /// the separate counter keeps the filter/finish logic untouched.
+
     pub staged: Vec<u8>,
     pub bytes_written: u64,
-    pub expect_size: u64,          // 5202 raw_file_size (UNCOMPRESSED length)
-    pub expect_compressed: u64,     // 5202 file_size (compressed length; 0 = absent)
-    pub expect_sha: Option<Vec<u8>>, // 5202 sha_file (SHA-1 of RAW bytes)
-    /// The console's 5202 source jobid. Ground rule: every bridge->console
-    /// frame of this transfer (5216 heartbeats, the 5205 finish ack) must
-    /// echo it as jobid_target so the era client's JobID matcher can route
-    /// the callback to the waiting transfer state.
+    pub expect_size: u64,
+    pub expect_compressed: u64,
+    pub expect_sha: Option<Vec<u8>>,
+
+    pub declared_ts: Option<u64>,
+
     pub jobid: Option<u64>,
     pub committed: bool,
     pub sha_verified: bool,
-    /// Set when the bridge has sent the server->client 5205 for this
-    /// transfer (era direction: the console waits for it before committing).
+
     pub finished: bool,
     pub last_console_rx: Option<Instant>,
     pub last_heartbeat_tx: Option<Instant>,
@@ -98,18 +67,10 @@ pub struct RelayInterceptResult {
 }
 
 pub const UPLOAD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
-/// PREEMPTIVE-FIRST-BEAT (2026-12-02, verified edit): the console pauses at
-/// each 12-chunk window until a 5216 releases it. Waiting the full 1 s
-/// interval for the FIRST beat adds ~1 s of dead air per 112 KiB window.
-/// Fire the first beat after only 300 ms of quiet, then settle into the
-/// standard 1 s cadence for subsequent beats.
+
 pub const UPLOAD_HEARTBEAT_FIRST_BEAT: Duration = Duration::from_millis(300);
 const UPLOAD_HEARTBEAT_GIVE_UP: u32 = 20;
-/// NEXT-SESSION RE-ARM (2026-12-02, verified edit): a replay job whose
-/// abort+retry budget was spent in a PREVIOUS session is eligible again
-/// once the CM leg reopens — Valve's per-filename pending-upload lock from
-/// the dead session is cleared on its own, so the fresh attempt can
-/// succeed. Cleared by `clear_stranded_upload_flags` at session attach.
+
 use std::sync::atomic::{AtomicU64, Ordering};
 static STRANDED_REARM_SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 static SESSION_STAMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -121,11 +82,6 @@ pub fn bump_replay_session_generation() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Request builders (era replies + upstream service calls).
-// ---------------------------------------------------------------------------
-
-/// Era-shaped reply echoing the console's source jobid as target jobid.
 pub(crate) fn build_era_reply(
     emsg: u32,
     upstream_header: &[u8],
@@ -143,7 +99,6 @@ pub(crate) fn build_era_reply(
     p::message(emsg, &hdr, &body_out)
 }
 
-/// 5220 DeleteFileResponse: eresult + app_id + file_name, jobid echoed.
 pub(crate) fn delete_reply_frame(
     upstream_header: &[u8],
     app: u32,
@@ -157,7 +112,6 @@ pub(crate) fn delete_reply_frame(
     build_era_reply(EMSG_UFS_DELETE_FILE_RESPONSE, upstream_header, body, ok, None)
 }
 
-/// Enqueue the Begin leg of the proven upload chain for one job.
 pub(crate) fn build_begin_upload_request(
     state: &CloudSyncState,
     jobid: u64,
@@ -170,20 +124,23 @@ pub(crate) fn build_begin_upload_request(
     p::vi(CU_REQ_FILE_SIZE_FIELD, size as u64, &mut body);
     put_string_field(&mut body, CU_REQ_FILENAME_FIELD, filename);
     put_string_field(&mut body, CU_REQ_FILE_SHA_FIELD, sha_hex);
-    // OVERWRITE-MATCH FIX (2026-12-02, capture 22:39): the enumerate 147
-    // carries Valve's stored platform string as "Windows" (hex
-    // 57696e646f7773), capital W. BeginHTTPUpload for a name that ALREADY
-    // exists in the cloud matches this field against the platform tags on
-    // record — lowercase "windows" never matches, so every overwrite
-    // returned k_EResultNoMatch (29) with an empty body (no CDN PUT URL),
-    // while fresh-name uploads (probes, the first upload of a name)
-    // succeeded because nothing was on record to match against.
-    // Same session, same envelope: delete (no platforms field) returned OK,
-    // the abort-commit returned FileNotFound(9) — ruling out lock and
-    // entitlement theories. Match Valve's canonical casing exactly.
+
     put_string_field(&mut body, CU_REQ_PLATFORMS_FIELD, "Windows");
     let mut header = Vec::new();
     push_service_header(state, jobid, CLOUD_BEGIN_UPLOAD_METHOD_NAME, &mut header);
+    p::message(EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, &header, &body)
+}
+
+pub(crate) const LAUNCH_INTENT_IGNORE_PENDING_FIELD: u32 = 4;
+
+pub(crate) fn build_launch_intent_request(state: &CloudSyncState, jobid: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    p::vi(CU_REQ_APPID_FIELD, APP_PORTAL2 as u64, &mut body);
+
+    p::vi(LAUNCH_INTENT_IGNORE_PENDING_FIELD, 1, &mut body);
+
+    let mut header = Vec::new();
+    push_service_header(state, jobid, CLOUD_APP_LAUNCH_INTENT_METHOD_NAME, &mut header);
     p::message(EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, &header, &body)
 }
 
@@ -204,12 +161,6 @@ pub(crate) fn build_commit_upload_request(
     p::message(EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, &header, &body)
 }
 
-// ---------------------------------------------------------------------------
-// Cloud.Delete#1 — the Valve-side half of a console 5219. Mirrors the
-// BeginHTTPUpload service envelope exactly (151 + push_service_header);
-// response is a 147 matched by jobid_target. upload_batch_id has no producer
-// in this flow (we never learned one from a Begin response for a delete),
-// so it is omitted — protobuf-legal for a uint64 default of 0.
 pub(crate) fn build_cloud_delete_request(
     state: &CloudSyncState,
     jobid: u64,
@@ -228,20 +179,14 @@ pub(crate) fn build_cloud_delete_request(
 pub struct DeleteInFlight {
     pub jobid: Option<u64>,
     pub masked_name: String,
-    /// Console-facing era name (for the 5220 body) + app id.
+
     pub era_name: String,
     pub app: u32,
-    /// The 5219's own request header — the deferred 5220 is built from it
-    /// so the jobid-pairing ground rule holds console-side too.
+
     pub reply_header: Vec<u8>,
     pub started: Option<Instant>,
 }
 
-/// Queue the Valve-side delete for one tombstoned masked name and DEFER the
-/// console's 5220: it is emitted from the 147 matcher once Valve's Cloud
-/// .Delete#1 verdict lands (or FAIL on timeout — never silence). Returns
-/// true only when a NEW flight was armed; false (already in flight — caller
-/// must answer the 5219 synchronously instead of leaving it hanging).
 pub fn queue_cloud_delete(state: &mut CloudSyncState, masked_name: &str, app: u32, era_name: &str, reply_header: &[u8]) -> bool {
     if state.delete_in_flight.jobid.is_some() {
         cs_event(
@@ -261,6 +206,12 @@ pub fn queue_cloud_delete(state: &mut CloudSyncState, masked_name: &str, app: u3
     };
     let frame = build_cloud_delete_request(state, jobid, masked_name, app);
     state.pending_upstream_frames.push(frame);
+
+    super::sync_journal::spool_delete(&super::sync_journal::PendingDeleteRecord {
+        masked_name: masked_name.to_string(),
+        era_name: era_name.to_string(),
+        app,
+    });
     cs_event(
         "cloud_sync_delete_sent",
         json!({"method": CLOUD_DELETE_METHOD_NAME, "masked_name": masked_name,
@@ -269,10 +220,6 @@ pub fn queue_cloud_delete(state: &mut CloudSyncState, masked_name: &str, app: u3
     true
 }
 
-/// Timeout armor for the deferred 5220: if Valve's 147 has not landed within
-/// UFS_REPLY_TIMEOUT, answer the console FAIL, roll the tombstone back, and
-/// clear the slot (the console re-sends 5219 next session, closing the loop
-/// honestly). Called from observe_up's pump block.
 pub fn pump_delete_timeout(state: &mut CloudSyncState) {
     let expired = state
         .delete_in_flight
@@ -283,15 +230,14 @@ pub fn pump_delete_timeout(state: &mut CloudSyncState) {
     }
     let d = std::mem::take(&mut state.delete_in_flight);
     state.pending_deletes.retain(|n| *n != d.masked_name);
-    // DELETE-RETRY POLICY (cache the timeout as a failed verdict): repeat
-    // 5219s for this era name this session are answered from cache with
-    // FAIL ("cloud copy still exists, retry later") instead of re-arming
-    // fresh Cloud.Delete flights every retry cycle.
+
     if !d.era_name.is_empty() {
         state.delete_verdict_cache.insert(d.era_name.clone(), false);
     }
     let frame = delete_reply_frame(&d.reply_header, d.app, &d.era_name, false);
     state.pending_console_frames.push(frame);
+
+    super::sync_journal::clear_delete(&d.masked_name);
     cs_event(
         "cloud_sync_delete_timeout",
         json!({"masked_name": d.masked_name, "valve_eresult": "absent",
@@ -299,14 +245,6 @@ pub fn pump_delete_timeout(state: &mut CloudSyncState) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Ticket lookups.
-// ---------------------------------------------------------------------------
-
-/// CHUNK pairing: a FINISHED ticket is terminal — after our server-ack 5205
-/// the console either commits (paired via _any) or reconnects with a fresh
-/// 5202 which must open a NEW ticket against a re-truncated stage (the
-/// 2026-12-01 capture: 12 fresh chunks refused chunk_gap_have=122880).
 fn ticket_key_by_sha(broker: &UploadBrokerState, sha: Option<&[u8]>) -> Option<String> {
     let sha = sha?;
     broker
@@ -316,8 +254,6 @@ fn ticket_key_by_sha(broker: &UploadBrokerState, sha: Option<&[u8]>) -> Option<S
     .map(|(k, _)| k.clone())
 }
 
-/// COMMIT/close pairing: 5205-finished tickets are exactly what a 5251
-/// commit (or a violating late inbound 5205) refers to.
 fn ticket_key_by_sha_any(broker: &UploadBrokerState, sha: Option<&[u8]>) -> Option<String> {
     let sha = sha?;
     broker
@@ -327,12 +263,6 @@ fn ticket_key_by_sha_any(broker: &UploadBrokerState, sha: Option<&[u8]>) -> Opti
     .map(|(k, _)| k.clone())
 }
 
-// ---------------------------------------------------------------------------
-// Chunk intake, heartbeats, and the server->client 5205 finisher.
-// ---------------------------------------------------------------------------
-
-/// 5204 chunk: append compressed-stream bytes to the in-RAM staged buffer.
-/// Gap = loud refusal (era client restarts every 5202 from offset 0).
 fn relay_chunk_intake(
     broker: &mut UploadBrokerState,
     body: &[u8],
@@ -353,12 +283,7 @@ fn relay_chunk_intake(
     t.hb_no_progress = 0;
 
     let cur = t.staged.len() as u64;
-    // Gap = loud refusal (era client restarts every 5202 from offset 0),
-    // EXCEPT the era restart itself: when the console re-opens the transfer
-    // from offset 0 on a NEW 5202/session (2026-12-02 capture: 12 chunks
-    // refused chunk_gap_have=122880 want=0.. after a fresh stage_reset),
-    // truncate the buffer and accept — this is a legitimate re-stream, not
-    // a desync. Any other gap stays fatal.
+
     if start == 0 && cur != 0 {
         cs_event(
             "cloud_sync_ufs_chunk_restart_truncate",
@@ -400,16 +325,7 @@ fn build_ufs_upload_heartbeat(
     staged_offset: u64,
     jobid: Option<u64>,
 ) -> Vec<u8> {
-    // 2026-12-02 direction fix: the era window pump is the SERVER->CLIENT
-    // empty CMsgClientUFSTransferHeartbeat (emsg 5216, proto 987-988: no
-    // fields). The previous data-less 5204 was a CLIENT->SERVER message the
-    // console's dispatch table has no handler for (era_ufsclient.cs registers
-    // only Encrypt/LoginResp/UploadResp/Finished on the client side) — it was
-    // silently ignored, so the console sat at its 122,880-byte initial burst
-    // window forever. Valve's real UFS server sends 5216 so the client keeps
-    // streaming chunks; staged_offset is kept for logging/auditing only.
-    // Jobid: echo the 5202's source jobid as jobid_target when known, per
-    // the request/response pairing ground rule.
+
     let _ = sha;
     let _ = staged_offset;
     let mut header = Vec::new();
@@ -425,8 +341,6 @@ fn build_ufs_upload_heartbeat(
     p::message(EMSG_UFS_TRANSFER_HEARTBEAT, &header, &[])
 }
 
-/// One heartbeat per silent in-flight ticket whose stream is not yet
-/// complete (the console's window pump needs bridge-side 5204 traffic).
 pub fn pump_upload_heartbeats(broker: &mut UploadBrokerState) -> Vec<Vec<u8>> {
     let now = Instant::now();
     let due: Vec<String> = broker
@@ -463,10 +377,6 @@ pub fn pump_upload_heartbeats(broker: &mut UploadBrokerState) -> Vec<Vec<u8>> {
     frames
 }
 
-/// SERVER->CLIENT 5205 Finished: the era console streams its full compressed
-/// stream, then WAITS for this ack before it will send the 5251 commit.
-/// Fire it one quiet interval after the last chunk when the staged stream
-/// recovers cleanly (SHA-1 anchored); terminal per transfer.
 pub fn try_finish_console_uploads(
     broker: &mut UploadBrokerState,
     admitted_out: &mut Vec<AdmittedUpload>,
@@ -482,15 +392,7 @@ pub fn try_finish_console_uploads(
                 && t.bytes_written > 0
                 && t.last_console_rx
                     .is_some_and(|rx| now.duration_since(rx) >= UPLOAD_HEARTBEAT_INTERVAL)
-                // 2026-12-01 deadlock fix: never declare a merely-quiet,
-                // still-incomplete transfer finished. The old filter fired
-                // a fail 5205 mid-stream at the first 3s-quiet tick (the
-                // console had paused at 122,880 waiting for bridge-side
-                // 5204 pump traffic), set `finished` (terminal), and
-                // thereby excluded the ticket from pump_upload_heartbeats
-                // — the pump was disarmed after one beat and the session
-                // died peer_closed. Fire the 5205 only when the compressed
-                // stream is complete OR the pump has exhausted patience.
+
                 && (t.expect_compressed != 0
                     && t.bytes_written >= t.expect_compressed
                     || t.hb_no_progress >= UPLOAD_HEARTBEAT_GIVE_UP)
@@ -499,17 +401,14 @@ pub fn try_finish_console_uploads(
         .collect();
     for key in keys {
         let Some(t) = broker.tickets.get_mut(&key) else { continue };
-        let staged = std::mem::take(&mut t.staged); // RAM, owned
+        let staged = std::mem::take(&mut t.staged);
         let ok = (|| -> bool {
             if staged.len() as u64 != t.bytes_written {
                 return false;
             }
             let rrb = recover_raw_bytes(&staged, t.expect_sha.as_deref(), t.expect_size);
             if let Err(reason) = &rrb {
-                // 2026-12-02 diagnosis aid: every prior capture ends with
-                // stream_complete:false after FULL transfers. Log WHY the
-                // recovery failed (ZIP/zlib/raw all rejected) so the next
-                // capture distinguishes codec mismatch from short streams.
+
                 cs_event(
                     "cloud_sync_ufs_recover_failed_detail",
                     json!({
@@ -518,17 +417,17 @@ pub fn try_finish_console_uploads(
                         "expect_compressed": t.expect_compressed,
                         "expect_raw": t.expect_size,
                         "reason": reason,
-                        // Hash-anchor forensics: compare what the console
-                        // declared in the 5202 against what we actually
-                        // hold. If sha1_of_staged ≠ sha_declared, the era
-                        // client hashes something other than the raw file
-                        // (compressed stream / manifest sha / other algo)
-                        // and the raw-accept branch can never fire.
+
                         "sha_declared_hex": t.expect_sha.as_deref().map(to_hex),
                         "sha1_of_staged_hex": Some(to_hex(&sha1_bytes(&staged))),
                         "sha_match_raw": t.expect_sha.as_deref()
                             .is_some_and(|e| e == sha1_bytes(&staged).as_slice()),
                         "staged_head_hex": to_hex(&staged[..staged.len().min(16)]),
+
+                        "sha_capture": super::sync_helpers::sha_capture_candidates(
+                            &staged,
+                            t.expect_sha.as_deref(),
+                        ),
                     }),
                 );
             }
@@ -546,27 +445,18 @@ pub fn try_finish_console_uploads(
         if let Some(sess) = broker.handshake.hdr_session {
             p::vi(HDR_SESSION_FIELD, session_varint(sess as u32), &mut header);
         }
-        // Ground rule: echo the 5202's source jobid so the era client's
-        // JobID matcher routes the finish ack to the waiting transfer
-        // (era_ufsclient.cs pairs UploadFileFinishedCallback by TargetJobID).
+
         if let Some(j) = t.jobid {
             p::fixed64(HDR_JOBID_TARGET_FIELD, j, &mut header);
         }
         frames.push(p::message(EMSG_UFS_UPLOAD_FILE_FINISHED, &header, &body));
-        // AUTO-ADMISSION (2026-12-02 fix): the era console never sends a 5251
-        // commit — after receiving the success 5205 it considers the
-        // transfer handed off and hangs up its per-file UFS session
-        // (captures: peer_closed ~200ms after finished_server_ack, no
-        // commit_unknown / no 5251 ever observed). The GR3 admission the
-        // commit used to trigger must therefore run HERE, on a stream that
-        // is complete AND recovered cleanly: masked name + canonical gate +
-        // raw staging + StoreEntry. `out` exports them to the CM leg's
-        // replay queue via the same channel as a 5251-driven admission.
+
         if ok {
             let era_name = t.era_name.clone();
             let tapp = t.app;
             let expect_size = t.expect_size;
             let expect_sha = t.expect_sha.clone();
+            let declared_ts = t.declared_ts;
             let admitted_entry = (|| -> Option<AdmittedUpload> {
                 let raw = recover_raw_bytes(&staged, expect_sha.as_deref(), expect_size).ok()?;
                 if expect_size != 0 && raw.len() as u64 != expect_size {
@@ -583,6 +473,7 @@ pub fn try_finish_console_uploads(
                     app: tapp,
                     size: raw.len() as u32,
                     sha1: sha1_bytes(&raw),
+                    declared_ts,
                     raw,
                 })
             })();
@@ -598,9 +489,7 @@ pub fn try_finish_console_uploads(
                             "via": "auto_admission",
                         }),
                     );
-                    // Export to the replay pipeline: the caller (gateway.rs
-                    // UFS-leg timer thread) drains admissions the same way
-                    // ufs_relay_dispatch's `export` is drained.
+
                     admitted_out.push(entry);
                 }
                 None => {
@@ -619,18 +508,11 @@ pub fn try_finish_console_uploads(
                 "stream_complete": ok,
             }),
         );
-        t.finished = true; // terminal: one 5205 per transfer, ever
+        t.finished = true;
     }
     frames
 }
 
-// ---------------------------------------------------------------------------
-// 5251 commit: GR3 admission.
-// ---------------------------------------------------------------------------
-
-/// Verify SHA + size, build the masked name via the canonical builder +
-/// gate, and admit the recovered RAW bytes INLINE (RAM, stateless — the
-/// replay queue is the only carrier). Return (5252, admissions).
 fn relay_commit_finish(
     broker: &mut UploadBrokerState,
     header: &[u8],
@@ -679,6 +561,7 @@ fn relay_commit_finish(
                 app: t_clone.app,
                 size: raw.len() as u32,
                 sha1: actual,
+                declared_ts: t_clone.declared_ts,
                 raw,
             })
         })();
@@ -724,12 +607,6 @@ fn relay_commit_finish(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Relay dispatcher — the bridge's own UFS "server" for the console's GR2/GR3
-// upload conversation. Everything it handles is consumed (never relayed
-// upstream): the CM never speaks this legacy protocol.
-// ---------------------------------------------------------------------------
-
 pub fn ufs_relay_dispatch(
     broker: &mut UploadBrokerState,
     frame: &[u8],
@@ -739,16 +616,14 @@ pub fn ufs_relay_dispatch(
     cloud: &mut super::sync_state::CloudSyncState,
 ) -> RelayInterceptResult {
     let mut out = RelayInterceptResult::default();
-    // Delete-request state, hoisted so the deferred 5220 reply (built after
-    // the match, per the jobid-pairing ground rule) can read the verdict.
+
     let mut replied_delete = false;
     let mut delete_ok = false;
-    let _ = &mut delete_ok; // reassigned in the 5219 arm via shadowed local
+    let _ = &mut delete_ok;
     let mut delete_app: u32 = 0;
     let mut delete_name = String::new();
     let mut delete_reply_hdr: Vec<u8> = Vec::new();
-    // True when the 5220 is deferred behind the Valve-side Cloud.Delete#1
-    // reply (matched in observe_down_upload_leg / pumped on timeout).
+
     let mut delete_deferred_to_valve = false;
     let Ok((_, header, body)) = p::proto(frame) else { return out };
     let emsg = match p::id(frame) {
@@ -792,10 +667,31 @@ pub fn ufs_relay_dispatch(
 
         EMSG_UFS_UPLOAD_FILE_REQUEST => {
             let Ok(bf) = p::fields(body) else { return out };
+
+            let http_handoff_armed =
+                std::env::var("P2M_UFS_HTTP_HANDOFF").ok().as_deref() == Some("1");
+            if http_handoff_armed {
+
+                let Some(host_v4) = crate::gateway::ufs_handoff_host() else {
+                    return out;
+                };
+                let handoff_host = host_v4.to_string();
+                super::sync_http_broker::dispatch_5202_http_handoff(
+                    broker,
+                    &header,
+                    &bf,
+                    &handoff_host,
+                    super::sync_http_broker::ufs_http_port(),
+                    &mut out,
+                );
+                return out;
+            }
             let app = p::uint(&bf, UREQ_APPID).ok().flatten().unwrap_or(0) as u32;
             let compressed_size = p::uint(&bf, UREQ_FILE_SIZE).ok().flatten().unwrap_or(0);
             let raw_size = p::uint(&bf, UREQ_RAW_SIZE).ok().flatten().unwrap_or(0);
             let sha = p::bytes(&bf, UREQ_SHA).ok().flatten().map(|b| b.to_vec());
+
+            let declared_ts = p::uint(&bf, UREQ_TS).ok().flatten();
             let Some(name) = p::bytes(&bf, UREQ_NAME)
             .ok()
             .flatten()
@@ -811,14 +707,14 @@ pub fn ufs_relay_dispatch(
                                   expect_size: raw_size,
                                   expect_compressed: compressed_size,
                                   expect_sha: sha.clone(),
+                                  declared_ts,
                                   jobid: p::uint(&p::fields(&header).unwrap_or_default(), HDR_JOBID_SOURCE_FIELD).ok().flatten(),
                                   committed: false,
                                   sha_verified: false,
                                   finished: false,
                                   ..UploadTicket::default()
             });
-            // Fresh ticket = fresh transfer: the RAM buffer starts empty
-            // by construction (stateless — no stage_reset, no disk).
+
             broker.handshake.last_era_name = Some(name.clone());
             cs_event(
                 "cloud_sync_ufs_upload_request",
@@ -828,9 +724,9 @@ pub fn ufs_relay_dispatch(
             let mut body_out = Vec::new();
             p::vi(1, 1, &mut body_out);
             if let Some(sha) = &sha {
-                p::bin(2, sha, &mut body_out); // pair by SHA
+                p::bin(2, sha, &mut body_out);
             }
-            p::vi(URESP_USE_HTTP, 0, &mut body_out); // socket chunks
+            p::vi(URESP_USE_HTTP, 0, &mut body_out);
             let hf = p::fields(&header).unwrap_or_default();
             let jobid_override =
                 p::uint(&hf, HDR_JOBID_SOURCE_FIELD).ok().flatten().or_else(mint_local_jobid);
@@ -848,7 +744,7 @@ pub fn ufs_relay_dispatch(
             if let Err(reason) = relay_chunk_intake(broker, body) {
                 cs_event("cloud_sync_ufs_chunk_refused", json!({"reason": reason}));
             }
-            // No reply per era semantics.
+
         }
 
         EMSG_UFS_UPLOAD_COMMIT => {
@@ -860,9 +756,7 @@ pub fn ufs_relay_dispatch(
         }
 
         EMSG_UFS_UPLOAD_FILE_FINISHED => {
-            // Late/violating inbound 5205 (era direction is server->client).
-            // Answer to keep silence impossible, but never treat it as the
-            // transfer-complete signal — the console never sends one.
+
             out.consumed = true;
             let bf = p::fields(body).unwrap_or_default();
             let sha = [FINISH_RESP_SHA_FILE_FIELD, 3, 2, 1]
@@ -905,10 +799,7 @@ pub fn ufs_relay_dispatch(
         }
 
         EMSG_UFS_DOWNLOAD_REQUEST => {
-            // FEATURE-COMPLETE DOWNLOAD (2026-12-02): 5210 arrives on the
-            // UFS relay leg (port 27056), not the CM leg — the CM-leg
-            // handler in observe_up never fires for these. Provenance gate
-            // identical to sync_download::handle_download_request.
+
             out.consumed = true;
             match super::sync_download::handle_download_request(cloud, frame) {
                 Ok(Some(reply)) => out.console_frames.push(reply),
@@ -931,13 +822,7 @@ pub fn ufs_relay_dispatch(
         }
 
         EMSG_UFS_DELETE_FILE_REQUEST => {
-            // FEATURE-COMPLETE DELETE (2026-12-02): the console sends 5219
-            // immediately after every successful UFS logon (captures
-            // 2026-12-02 08:28). Provenance gate, fail-closed: only a file
-            // the console itself authored this session may be deleted, and
-            // the delete executes in BOTH directions — the Valve cloud copy
-            // (masked name) is tombstoned via Cloud.Delete downstream, and
-            // the console's own staged/raw artifacts are removed.
+
             out.consumed = true;
             let bf = p::fields(body).unwrap_or_default();
             let app = p::uint(&bf, DEL_REQ_APP_ID_FIELD).ok().flatten().unwrap_or(0) as u32;
@@ -946,30 +831,28 @@ pub fn ufs_relay_dispatch(
             .flatten()
             .and_then(|b| String::from_utf8(b.to_vec()).ok())
             .unwrap_or_default();
+
+            let is_explicit_delete = p::uint(
+                &bf,
+                DEL_REQ_IS_EXPLICIT_DELETE_FIELD,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|v| v != 0);
+
+            cs_event(
+                "cloud_sync_delete_explicit_flag",
+                json!({
+                    "name": &name,
+                    "is_explicit_delete": is_explicit_delete,
+                    "note": "parsed only; visibility capture-gated (Step 4 sub-2)",
+                }),
+            );
             replied_delete = true;
             delete_app = app;
             delete_name = name.clone();
             delete_reply_hdr = header.to_vec();
 
-            // When the Valve-side Cloud.Delete#1 half is armed below, the
-            // console's 5220 is DEFERRED: emitted from the 147 matcher (or
-            // pump_delete_timeout) so delete_ok truly reflects Valve's
-            // verdict. The synchronous reply here is then only for the
-            // fail-closed/refused paths.
-            // (deferred flag hoisted to the dispatcher scope)
-            // PROVENANCE (widened 2026-12-02, capture 11:55): the console
-            // re-sends 5219 across fresh UFS sessions for a file it deleted
-            // locally, and the session store is empty after each restart —
-            // the old origin=="console"-in-store gate refused it 6+ times
-            // while the cloud copy survived, so the file reappeared in
-            // every enumerate and the console looped forever. Trust rule
-            // mirrors download rev-2: an era name that masks canonically
-            // for OUR steamid to a name present in valve_files is our own
-            // file by construction — accept the delete either way.
-            // Stateless delete (2026-12-02 refactor): provenance is the
-            // CANONICAL MASKED NAME in valve_files (the only memory is the
-            // cloud itself); the in-RAM staged buffer is dropped along with
-            // the ticket. No disk artifacts exist to remove.
             let masked_target = {
                 let canonical = build_masked_filename(steamid, &name);
                 if masked_filename_is_canonical(&canonical, steamid)
@@ -983,32 +866,24 @@ pub fn ufs_relay_dispatch(
                     None
                 }
             };
-            // Drop any in-RAM staging for this era name (stateless tidiness).
+
             broker
                 .tickets
                 .retain(|_, t| t.era_name != name || t.staged.is_empty() && t.bytes_written == 0);
             let delete_ok_local = masked_target.is_some();
             delete_ok = delete_ok_local;
-            // ONE FLIGHT PER NAME PER SESSION (DELETE-RETRY POLICY): if a
-            // 5220 verdict for this era name was already delivered this
-            // session (the final reply block answers from cache), never arm
-            // a fresh Cloud.Delete flight or push a fresh tombstone for a
-            // repeat 5219 — the console learns "retry later" instead of
-            // spawning flights in a loop.
+
             let verdict_cached = cloud.delete_verdict_cache.contains_key(&name);
             if let Some(ref masked) = masked_target {
                 if !verdict_cached {
-                // Suppress from every future manifest. The Valve-side half
-                // now fires for real: Cloud.Delete#1 (mirrored from the
-                // BeginHTTPUpload envelope), reply matched by jobid; on
-                // Valve's failure the tombstone rolls back and the console
-                // re-sends 5219 next session, closing the loop honestly.
+
                 if !cloud.pending_deletes.contains(masked) {
                     cloud.pending_deletes.push(masked.clone());
                 }
+
+                super::sync_known_registry::forget_deleted(masked);
                 if queue_cloud_delete(cloud, masked, app, &name, &header) {
-                    // The 5220 is now Valve-gated: suppress the synchronous
-                    // reply for this path; it flies from the 147 matcher.
+
                     delete_deferred_to_valve = true;
                 }
                 cloud.upload_queue.retain(|j| &j.masked_name != masked);
@@ -1017,7 +892,7 @@ pub fn ufs_relay_dispatch(
                     json!({"app": app, "name": name, "masked_name": masked,
                         "via": "canonical_cloud_copy"}),
                 );
-                } // !verdict_cached inner scope close
+                }
             }
             if masked_target.is_none() {
                 cs_event(
@@ -1031,22 +906,11 @@ pub fn ufs_relay_dispatch(
             }
         }
 
-        _ => {} // not upload traffic; flows through normally
+        _ => {}
     }
-    // Deferred 5220 reply (built here so the arm's verdicts settle first):
-    // Valve-gated when a Cloud.Delete#1 is in flight (the reply flies from
-    // the 147 matcher / timeout pump); OK when provenance allowed the
-    // delete; FAIL otherwise — jobid echoed per the pairing ground rule,
-    // using the request's own header.
+
         if replied_delete && !delete_deferred_to_valve {
-        // DELETE-RETRY POLICY (2026-12-02, per operator): after ANY answered
-        // 5220 for an era name (refusal above, or a Valve-FAILED verdict
-        // matched by observe_down_upload_leg), the console must learn "the
-        // cloud copy still exists, delete did not succeed" so it retries
-        // LATER (next session/boot) — never a loop of fresh flights inside
-        // one session. Cache the verdict per era name for this session:
-        // subsequent 5219s for the same name get the identical 5220
-        // immediately, no new Cloud.Delete arm.
+
         if cloud.delete_verdict_cache.contains_key(&delete_name) {
             let cached_ok = cloud.delete_verdict_cache[&delete_name];
             let frame = delete_reply_frame(
@@ -1062,29 +926,57 @@ pub fn ufs_relay_dispatch(
                 &delete_reply_hdr, delete_app, &delete_name, delete_ok,
             );
             out.console_frames.push(frame);
-            // Remember the verdict so the next 5219 for this name is
-            // answered from cache — one Valve flight per name per session.
+
             cloud.delete_verdict_cache.insert(delete_name.clone(), delete_ok);
         }
     }
     out
 }
 
-// ---------------------------------------------------------------------------
-// CM-leg upload machine (bridge -> Steam Cloud): single-flight Begin ->
-// CDN PUT -> Commit. Producers: probe, broker replay, harvest.
-// ---------------------------------------------------------------------------
-
-/// Drain the next queued upload job into the single-flight slot and send
-/// the Begin leg. One Begin per idle tick; the 147 matcher advances it.
 pub fn pump_upload_queue(state: &mut CloudSyncState) {
     if state.upload_phase != UploadPhase::Idle {
-        return; // a leg is in flight
+        return;
+    }
+
+    if state.launch_intent_jobid.is_none() {
+        let jobid = state.allocate_jobid();
+        state.launch_intent_jobid = Some(jobid);
+        let frame = build_launch_intent_request(state, jobid);
+        state.pending_upstream_frames.push(frame);
+        cs_event(
+            "cloud_sync_launch_intent_sent",
+            json!({"jobid": jobid, "ignore_pending_operations": true}),
+        );
+        return;
     }
     let Some(job) = state.upload_queue.pop_front() else { return };
     if job.kind == "harvest_fetch" {
         cs_event("cloud_sync_harvest_sentinel_dropped", json!({}));
         return;
+    }
+
+    if job.kind == "replay" || job.kind == "harvest" {
+        let job_sha = hex_to_bytes(&job.sha_hex);
+        let valve_matches = state
+            .valve_files
+            .iter()
+            .find(|vf| vf.name == job.masked_name)
+            .and_then(|vf| vf.sha.clone())
+            .is_some_and(|vs| vs == job_sha);
+        if valve_matches {
+            cs_event(
+                "cloud_sync_upload_skip_same_sha",
+                json!({
+                    "kind": job.kind,
+                    "masked_name": job.masked_name,
+                    "note": "cloud copy already matches spooled bytes; journal record discharged",
+                }),
+            );
+            super::sync_journal::clear_upload_by_digest(&job.masked_name);
+
+            state.upload_queue.retain(|j| j.masked_name != job.masked_name);
+            return;
+        }
     }
     let jobid = state.allocate_jobid();
     state.upload_jobid = Some(jobid);
@@ -1097,11 +989,7 @@ pub fn pump_upload_queue(state: &mut CloudSyncState) {
         &job.sha_hex,
         job.payload.len() as u32,
     );
-    // UPLOAD REQUEST TAP (2026-12-02): full hex of the BeginHTTPUpload
-    // we send upstream, so captures can field-walk the exact request
-    // (appid, file_size, filename, file_sha, platforms) against
-    // CCloud_BeginHTTPUpload_Request when a 29 comes back. The reply-side
-    // tap lives in observe_down_upload_leg's begin-result event.
+
     cs_event(
         "cloud_sync_upload_begin_request_tap",
         json!({
@@ -1127,9 +1015,6 @@ pub fn pump_upload_queue(state: &mut CloudSyncState) {
     );
 }
 
-/// CM-thread entry: absorb broker admissions (gateway drains its
-/// completed_uploads into pending_replay_jobs), convert each to an upload
-/// job. Bytes ride inline in RAM (stateless — no data_abs_path, no disk).
 pub fn pump_replay_jobs(state: &mut CloudSyncState) {
     if state.policy.upload_broker {
         let mut admitted = std::mem::take(&mut state.pending_replay_jobs);
@@ -1147,17 +1032,13 @@ pub fn pump_replay_jobs(state: &mut CloudSyncState) {
     }
 }
 
-/// 147 handler for the upload legs (Begin/Commit responses). Always
-/// Withholds the 147: these are the bridge's own conversations with Valve.
-/// Returns None when the frame is not one of ours.
 pub(crate) fn observe_down_upload_leg(
     state: &mut CloudSyncState,
     message: &[u8],
     job_target: Option<u64>,
     eresult: u64,
 ) -> Option<std::io::Result<super::sync_state::DownAction>> {
-    // Cloud.Delete reply (147) — matched FIRST: it is keyed by its own
-    // jobid_target and is orthogonal to the upload Begin/Commit flight.
+
     if state.delete_in_flight.jobid.is_some()
         && job_target.is_some_and(|j| Some(j) == state.delete_in_flight.jobid)
         {
@@ -1171,13 +1052,12 @@ pub(crate) fn observe_down_upload_leg(
                     "masked_name": masked,
                     "eresult": eresult,
                     "valve_deleted": ok,
-                    // Permanent when Valve agreed; otherwise roll the
-                    // tombstone back so the next enumerate restores the
-                    // entry and delete_ok looping cannot strand the file
-                    // in a half-deleted limbo.
+
                     "tombstone_final": ok,
                 }),
             );
+
+            super::sync_journal::clear_delete(&masked);
             if !ok {
                 let era_for_cache = state.delete_in_flight.era_name.clone();
                 let already_gone = eresult == ERESULT_NOMATCH as u64;
@@ -1196,28 +1076,45 @@ pub(crate) fn observe_down_upload_leg(
                     );
                 }
                 if !already_gone && !era_for_cache.is_empty() {
-                    // Failed verdict cached as delete_ok=false: repeat 5219s
-                    // for this name this session are answered from cache
-                    // ("cloud copy still exists, retry later") instead of
-                    // arming fresh Cloud.Delete flights.
+
                     state.delete_verdict_cache.insert(era_for_cache, false);
                 }
             } else {
                 let era_for_cache = state.delete_in_flight.era_name.clone();
                 if !era_for_cache.is_empty() {
-                    // Success verdict cached as true: repeat 5219s for this
-                    // name this session get an immediate OK 5220 from cache.
+
                     state.delete_verdict_cache.insert(era_for_cache, true);
                 }
             }
             return Some(Ok(super::sync_state::DownAction::Withhold));
         }
 
+    if state.launch_intent_jobid.is_some_and(|j| Some(j) == job_target) {
+        state.launch_intent_jobid = None;
+        let body_hex = p::proto(message)
+            .ok()
+            .map(|(_, _, b)| to_hex(b))
+            .unwrap_or_default();
+
+        let head_hex = to_hex(&message[..message.len().min(64)]);
+        cs_event(
+            "cloud_sync_launch_intent_result",
+            json!({
+                "eresult": eresult,
+                "jobid": job_target,
+
+                "reply_hex": body_hex,
+
+                "head_hex": head_hex,
+            }),
+        );
+    }
+
     if state.upload_phase == UploadPhase::BeginSent
         && job_target.is_some_and(|j| Some(j) == state.upload_jobid)
         {
             state.upload_jobid = None;
-            state.upload_phase = UploadPhase::Idle; // terminal unless success below
+            state.upload_phase = UploadPhase::Idle;
             let body = p::proto(message).ok().map(|(_, _, b)| b.to_vec());
             let job = state.upload_current.clone();
 
@@ -1235,11 +1132,7 @@ pub(crate) fn observe_down_upload_leg(
                     "eresult": eresult,
                     "url_host": host.clone().unwrap_or_default(),
                     "returned_headers": req_headers.len(),
-                    // FULL-REPLY TAP (2026-12-02): raw hex of the entire 147
-                    // body so a failing Begin can be field-walked completely
-                    // (eresult, host, path, headers) against
-                    // CCloud_BeginHTTPUpload_Response instead of inferred
-                    // from the empty-host symptom alone.
+
                     "reply_hex": body.as_ref().map(|b| to_hex(b)).unwrap_or_default(),
                 }),
             );
@@ -1277,9 +1170,7 @@ pub(crate) fn observe_down_upload_leg(
                     );
                 }
             } else if eresult == ERESULT_BUSY as u64 {
-                // Per-filename pending-upload lock: an earlier Begin for this
-                // name was abandoned before Commit. Abort the stale
-                // reservation now instead of waiting out the expiry window.
+
                 if let Some(mut job) = state.upload_current.take() {
                     job.abort = true;
                     let jobid = state.allocate_jobid();
@@ -1294,28 +1185,16 @@ pub(crate) fn observe_down_upload_leg(
                         "cloud_sync_upload_slot_aborting",
                         json!({"masked_name": job.masked_name, "begin_eresult": eresult}),
                     );
-                    // Keep the abort-commit in flight: the CommitSent
-                    // matcher below needs upload_current populated to pair
-                    // the 147 (previously this fell through to the shared
-                    // `upload_current = None`, orphaning the abort reply).
+
                     return Some(Ok(super::sync_state::DownAction::Withhold));
                 }
             } else {
-                // 2026-12-02 capture: replays fail at Begin with eresult 29
-                // (url_host empty, 0 headers returned). Leading hypothesis:
-                // Valve's per-filename pending-upload lock left armed by a
-                // session that died at BeginSent (the previous capture ends
-                // exactly there) — and Valve signals the locked name with
-                // 29 rather than BUSY, bypassing the recovery above.
-                // Remedy: clear the reservation with an abort-commit
-                // (succeeded=false) and requeue the job ONCE. A job already
-                // marked abort=true has had its second chance — give up.
-                if let Some(job) = state.upload_current.clone() {
-                    // NEXT-SESSION RE-ARM (2026-12-02): a job that spent its
-                    // abort+retry in a PREVIOUS session generation gets one
-                    // fresh chance after the CM leg reopened — Valve's
-                    // per-filename pending-upload lock from the dead session
-                    // clears server-side, so the fresh Begin can succeed.
+
+                let is_lock_shaped =
+                    eresult == ERESULT_NOMATCH as u64 || eresult == ERESULT_ACCESS_DENIED as u64;
+                if is_lock_shaped {
+                    if let Some(job) = state.upload_current.clone() {
+
                     let cur_gen = STRANDED_REARM_SESSION_GEN.load(Ordering::Relaxed);
                     let spent_gen = job.abort_spent_gen.unwrap_or(cur_gen);
                     if !job.abort || spent_gen < cur_gen {
@@ -1344,6 +1223,9 @@ pub(crate) fn observe_down_upload_leg(
                             "begin_eresult": eresult,
                             "note": "abort+retry already spent"}),
                     );
+
+                    super::sync_journal::clear_upload_by_digest(&job.masked_name);
+                    }
                 }
             }
             state.upload_current = None;
@@ -1372,12 +1254,18 @@ pub(crate) fn observe_down_upload_leg(
                         json!({"kind": kind, "file_committed": true,
                             "masked_name": masked.clone().unwrap_or_default()}),
                     );
-                    // STATELESS (2026-12-02): no StoreEntry bookkeeping —
-                    // Valve's cloud IS the record. The next enumerate is
-                    // the authoritative manifest; the era client reconciles
-                    // against it with its live local files. The harvest
-                    // notify tuple (name, size, sha1) rides harvest_done
-                    // because there is no store to look it up later.
+
+                    if let Some(name) = &masked {
+                        let sha = state.upload_current.as_ref()
+                            .and_then(|j| {
+                                let b = hex_to_bytes(&j.sha_hex);
+                                (b.len() == 20).then_some(b)
+                            });
+                        if let Some(sha) = sha {
+                            super::sync_journal::clear_upload(name, &sha);
+                        }
+                    }
+
                     if let (Some(name), Some(job)) = (&masked, state.upload_current.as_ref()) {
                         if job.kind == "harvest" {
                             state.harvest_done.push((
@@ -1399,7 +1287,6 @@ pub(crate) fn observe_down_upload_leg(
             None
 }
 
-/// Parse a 147 body's BeginHTTPUpload response into (host, path, headers).
 fn parse_begin_response(body: &[u8]) -> std::io::Result<(Option<String>, Option<String>, Vec<(String, String)>)> {
     let bf = p::fields(body)?;
     let host = p::bytes(&bf, CU_RESP_URL_HOST_FIELD).ok().flatten()
@@ -1421,8 +1308,6 @@ fn parse_begin_response(body: &[u8]) -> std::io::Result<(Option<String>, Option<
     Ok((host, path, headers))
 }
 
-/// One-shot probe (policy-gated): a tiny inert .ps3sav blob through the
-/// proven chain, timestamped to sidestep Valve's pending-upload lock.
 pub fn start_upload_probe(state: &mut CloudSyncState) {
     if !state.policy.upload_probe {
         return;
@@ -1460,4 +1345,44 @@ pub fn start_upload_probe(state: &mut CloudSyncState) {
         "cloud_sync_probe_armed",
         json!({"filename": filename, "payload_bytes": bytes.len()}),
     );
+}
+
+#[cfg(test)]
+mod step4_delete_tests {
+
+    use super::*;
+
+    fn parse_explicit(bf: &[crate::protocol::Field<'_>]) -> bool {
+        p::uint(bf, DEL_REQ_IS_EXPLICIT_DELETE_FIELD)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v != 0)
+    }
+
+    fn del_body(app: u32, name: &str, explicit: Option<u64>) -> Vec<u8> {
+        let mut b = Vec::new();
+        p::vi(DEL_REQ_APP_ID_FIELD, app as u64, &mut b);
+        p::bin(DEL_REQ_FILE_NAME_FIELD, name.as_bytes(), &mut b);
+        if let Some(v) = explicit {
+            p::vi(DEL_REQ_IS_EXPLICIT_DELETE_FIELD, v, &mut b);
+        }
+        b
+    }
+
+    #[test]
+    fn explicit_delete_flag_parses_true_when_set() {
+        let body = del_body(APP_PORTAL2, "SAVE/123/x.sav", Some(1));
+        let bf = p::fields(&body).unwrap();
+        assert!(parse_explicit(&bf), "field 3 set to 1 must parse true");
+    }
+
+    #[test]
+    fn explicit_delete_flag_defaults_false_when_absent_or_zero() {
+
+        let body_absent = del_body(APP_PORTAL2, "SAVE/123/x.sav", None);
+        assert!(!parse_explicit(&p::fields(&body_absent).unwrap()));
+
+        let body_zero = del_body(APP_PORTAL2, "SAVE/123/x.sav", Some(0));
+        assert!(!parse_explicit(&p::fields(&body_zero).unwrap()));
+    }
 }
