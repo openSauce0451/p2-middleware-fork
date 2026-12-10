@@ -22,7 +22,28 @@ const RED: Color32 = Color32::from_rgb(210, 50, 50);
 const AMBER: Color32 = Color32::from_rgb(220, 150, 20);
 const GRAY: Color32 = Color32::from_rgb(150, 150, 150);
 
-/// Render a QR code as half-block Unicode art, sized for the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PairLatch {
+
+    None,
+
+    Failed(String),
+
+    Paired,
+
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoTransport {
+
+    Unknown,
+
+    Lan,
+
+    Steam,
+}
+
 fn qr_ascii(url: &str) -> Result<String, Box<dyn std::error::Error>> {
     let code = QrCode::new(url.as_bytes())?;
     Ok(code.render::<unicode::Dense1x2>().quiet_zone(true).build())
@@ -36,14 +57,6 @@ fn status(ui: &mut egui::Ui, color: Color32, name: &str, value: &str) {
         ui.label(value);
     });
 }
-
-// ---------------------------------------------------------------------------
-// Headless LAN detection.
-//
-// `network::adapters()` returns an empty list on this host, so the headless
-// path resolves the LAN interface itself: whichever UP, non-loopback
-// interface holds an IPv4 address in the *same subnet as the PS3*.
-// ---------------------------------------------------------------------------
 
 #[cfg(not(windows))]
 fn detect_lan_adapter(ps3_ip: &str) -> Option<(String, String, u8)> {
@@ -88,9 +101,6 @@ fn detect_lan_adapter(ps3_ip: &str) -> Option<(String, String, u8)> {
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(24);
 
-            // Same subnet as the PS3? This is the test for_console() is
-            // supposed to perform, and it naturally excludes the VPN
-            // interfaces (100.85.0.0/24 and 10.2.0.2/32).
             let bits = prefix.min(32) as u32;
             let mask: u32 = if bits == 0 {
                 0
@@ -110,7 +120,6 @@ fn detect_lan_adapter(_ps3_ip: &str) -> Option<(String, String, u8)> {
     None
 }
 
-/// Kernel interface index, needed by `RouteClient::apply`.
 #[cfg(not(windows))]
 fn iface_index(name: &str) -> Option<u32> {
     let out = std::process::Command::new("ip")
@@ -118,7 +127,7 @@ fn iface_index(name: &str) -> Option<u32> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    // "2: enp39s0: <BROADCAST,MULTICAST,UP,LOWER_UP> ..."
+
     text.split(':').next()?.trim().parse::<u32>().ok()
 }
 
@@ -127,8 +136,6 @@ fn iface_index(_name: &str) -> Option<u32> {
     None
 }
 
-/// Last-resort router lookup: the default route on the LAN interface.
-/// Note the PS3 is on-link, so `ip route get <ps3>` yields no `via` clause.
 #[cfg(not(windows))]
 fn default_router_for(iface: &str) -> Option<String> {
     let out = std::process::Command::new("ip")
@@ -146,25 +153,13 @@ fn default_router_for(_iface: &str) -> Option<String> {
     None
 }
 
-/// Tiered LAN-gateway resolution for Linux. A single `ip route show default
-/// dev <iface>` is NOT sufficient while a VPN owns the default route
-/// (wg-quick removes the LAN's default from the main table): the dropdown
-/// came back empty and confirm_headless() died on "Router unknown".
-/// Tiers, most trustworthy first:
-///   1. the interface's own default route (`ip route show default dev X`);
-///   2. any default route in the main table whose device is this iface
-///      (covers metric-split setups where several defaults coexist);
-///   3. NetworkManager's stored DHCP lease for this interface
-///      ("option routers <ip>" in /var/lib/NetworkManager/internal/*.lease)
-///      — the router the DHCP server actually handed out, which stays
-///      valid regardless of the VPN hijacking the default route.
 #[cfg(target_os = "linux")]
 fn lan_gateway_for(iface: &str) -> Option<String> {
-    // Tier 1: the existing check.
+
     if let Some(gw) = default_router_for(iface) {
         return Some(gw);
     }
-    // Tier 2: all default routes, matched by device.
+
     let out = std::process::Command::new("ip")
         .args(["-4", "route", "show", "default"])
         .output()
@@ -173,7 +168,7 @@ fn lan_gateway_for(iface: &str) -> Option<String> {
     for line in text.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         let Some(via) = tokens.iter().position(|t| *t == "via") else {
-            continue; // malformed/unusual line — try the next one
+            continue;
         };
         let Some(dev) = tokens.iter().position(|t| *t == "dev") else {
             continue;
@@ -184,7 +179,7 @@ fn lan_gateway_for(iface: &str) -> Option<String> {
             }
         }
     }
-    // Tier 3: NetworkManager DHCP leases.
+
     if let Ok(entries) = std::fs::read_dir("/var/lib/NetworkManager/internal") {
         for entry in entries.flatten() {
             let Ok(text) = std::fs::read_to_string(entry.path()) else {
@@ -197,9 +192,7 @@ fn lan_gateway_for(iface: &str) -> Option<String> {
                 continue;
             }
             for line in text.lines() {
-                // lease lines look like:
-                //   option routers 192.168.1.1;
-                //   option domain-name-servers ...
+
                 if let Some(rest) = line.strip_prefix("option routers ") {
                     if let Some(ip) = rest.trim_end_matches(';').trim().split_whitespace().next() {
                         return Some(ip.to_string());
@@ -208,15 +201,11 @@ fn lan_gateway_for(iface: &str) -> Option<String> {
             }
         }
     }
-    // Tier 4 (non-sudo fix): /proc/net/route — world-readable, so it works
-    // even when the elevated helper never started. VPN route surgery can
-    // hide the LAN's default from `ip route show`, but /proc reflects the
-    // kernel's full table. Device-matched default route, same shape as the
-    // tiers above.
+
     if let Ok(proc_route) = std::fs::read_to_string("/proc/net/route") {
         for line in proc_route.lines().skip(1) {
             let col: Vec<&str> = line.split_whitespace().collect();
-            // Iface Destination Gateway ... Metric
+
             if col.len() >= 8 && col[0] == iface && col[1] == "00000000" {
                 let Ok(raw) = u32::from_str_radix(col[2], 16) else { continue };
                 let gw = std::net::Ipv4Addr::from(raw.swap_bytes());
@@ -229,14 +218,6 @@ fn lan_gateway_for(iface: &str) -> Option<String> {
     None
 }
 
-/// Linux adapter discovery for the GUI dropdown: enumerate every UP,
-/// non-loopback interface holding an IPv4 address, each paired with its
-/// default-route gateway (the same field semantics as the Windows
-/// PowerShell discovery: index = kernel ifindex, address/prefix = the
-/// interface's IPv4, gateway = the interface's default route).
-/// VPN tunnels (wg/tun/tap) intentionally appear like any other NIC —
-/// the same "select the right network" responsibility as on Windows;
-/// validity is judged later by for_console()/validate().
 #[cfg(target_os = "linux")]
 fn discover_adapters_linux() -> Result<Vec<Adapter>, String> {
     let out = std::process::Command::new("ip")
@@ -254,7 +235,7 @@ fn discover_adapters_linux() -> Result<Vec<Adapter>, String> {
         if state != "UP" || name == "lo" {
             continue;
         }
-        // First IPv4 address on the interface (form "a.b.c.d/prefix").
+
         let Some(field) = fields.clone().find(|f| f.contains('.')) else {
             continue;
         };
@@ -268,10 +249,7 @@ fn discover_adapters_linux() -> Result<Vec<Adapter>, String> {
             .unwrap_or(24);
 
         let index = iface_index(name).unwrap_or(0);
-        // Gateway: tiered lookup (direct default route > any main-table
-        // default matched by device > NetworkManager DHCP lease). A VPN
-        // owning the default route must not blank out the LAN's gateway —
-        // that previously emptied the dropdown entirely on VPN hosts.
+
         #[cfg(target_os = "linux")]
         let gateway = lan_gateway_for(name).unwrap_or_default();
         #[cfg(not(target_os = "linux"))]
@@ -285,16 +263,7 @@ fn discover_adapters_linux() -> Result<Vec<Adapter>, String> {
             gateway,
         });
     }
-    // Interfaces with no gateway cannot serve as the PS3's home network;
-    // dropping them mirrors the Windows filter (Where-Object IPv4DefaultGateway).
-    // FALLBACK (non-sudo Linux fix): when EVERY candidate lacks a gateway
-    // (typically a VPN owning the default route while the DHCP lease is
-    // unreadable), an empty list left the GUI with no dropdown at all and a
-    // dead Confirm button. Keep the unfiltered candidates instead — the
-    // blank gateway surfaces through validate()'s router complaint, the
-    // --router override, or the confirm() /proc fallback — but the user can
-    // at least SEE and pick their network. Normal hosts (some gateway
-    // present) are unaffected.
+
     let with_gateways: Vec<Adapter> = adapters
         .iter()
         .filter(|a| !a.gateway.is_empty())
@@ -304,7 +273,7 @@ fn discover_adapters_linux() -> Result<Vec<Adapter>, String> {
         if adapters.is_empty() {
             return Err("No suitable network interface found.".into());
         }
-        // All gateway-less: show them anyway rather than nothing.
+
         return Ok(adapters);
     }
     Ok(with_gateways)
@@ -316,17 +285,11 @@ fn discover_adapters_linux() -> Result<Vec<Adapter>, String> {
     unreachable!("only compiled on Linux")
 }
 
-/// Best-effort initial dropdown selection (user-friendliness): with only
-/// one interface there is nothing to choose; with a typed PS3 IP the
-/// interface sharing its subnet wins; otherwise the interface that owns
-/// the system's default route (the "current Internet" adapter) is the most
-/// likely home network. Any miss returns None — the user picks manually,
-/// and an existing explicit selection is never overridden.
 fn auto_select_adapter(adapters: &[Adapter], ps3_ip: &str) -> Option<u32> {
     if adapters.len() == 1 {
         return Some(adapters[0].index);
     }
-    // Subnet match against the typed PS3 address (may still be blank — skip).
+
     if let Ok(ps3) = ps3_ip.trim().parse::<std::net::Ipv4Addr>() {
         let matches: Vec<&Adapter> = adapters
             .iter()
@@ -344,14 +307,12 @@ fn auto_select_adapter(adapters: &[Adapter], ps3_ip: &str) -> Option<u32> {
             _ => {}
         }
     }
-    // Default-route owner: parse the main routing table's default routes
-    // and match by interface name. Purely heuristic — Confirm still
-    // validates everything.
+
     if let Ok(text) = std::fs::read_to_string("/proc/net/route") {
-        let mut best: Option<(u64, u32)> = None; // (lowest metric, index)
+        let mut best: Option<(u64, u32)> = None;
         for line in text.lines().skip(1) {
             let col: Vec<&str> = line.split_whitespace().collect();
-            // Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+
             if col.len() >= 8 && col[1] == "00000000" {
                 let Ok(metric) = col[7].parse::<u64>() else { continue };
                 if let Some(a) = adapters.iter().find(|a| a.name == col[0]) {
@@ -365,8 +326,7 @@ fn auto_select_adapter(adapters: &[Adapter], ps3_ip: &str) -> Option<u32> {
             return Some(index);
         }
     }
-    // Windows-safe fallback (the /proc read fails there): first adapter
-    // with a gateway — identical to no selection otherwise.
+
     adapters.iter().find(|a| !a.gateway.is_empty()).map(|a| a.index)
 }
 
@@ -392,13 +352,18 @@ struct App {
     headless: bool,
     last_qr: Option<String>,
     router_override: Option<String>,
-    /// (interface name, kernel index) resolved by headless detection.
+
     headless_iface: Option<(String, u32)>,
-    // --- SPAKE2 pairing (GUI) ---
+
+    #[allow(dead_code)]
+    slot_guard: Option<p2_middleware::slot::SlotGuard>,
+
+    #[allow(dead_code)]
+    tunnel_claim: Option<p2_middleware::tunnel_claim::TunnelClaim>,
+
     pair_role_host: bool,
     pair_internet: bool,
-    /// NEW three-way transport: 0 = LAN, 1 = Internet, 2 = Via Steam.
-    /// pair_internet is kept in sync for the existing LAN/Internet paths.
+
     pair_transport: u8,
     pair_code: String,
     pair_relay: String,
@@ -406,57 +371,45 @@ struct App {
     pair_busy: bool,
     pair_log: Vec<String>,
     pair_summary: Option<p2_middleware::pairing_app::PairingSummary>,
-    /// Embedded rendezvous relay: set-stop handle and bound port when the
-    /// host runs the relay itself ("host machine = relay").
+
     relay_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     relay_port: u16,
-    /// Bind result from the embedded relay thread (drained in
-    /// refresh_pair_context; None = not in flight).
+
     relay_bind_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
-    /// Suggested joiner address (our public IP:relay port), shown in the log.
+
     relay_hint: Option<String>,
-    /// Cached raw public IP (no port) — used to build the host's
-    /// self-reported public wire endpoint for the encrypted payload.
+
     public_ip: Option<String>,
-    /// Receiver for the best-effort public-IP lookup.
+
     relay_hint_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
-    /// Live pairing code while the host waits (big display).
+
     pair_code_live: Option<String>,
-    /// Traffic-light pairing status: None = idle, Some(true) = paired (green),
-    /// Some(false) = failed (red); amber derives from pair_busy at draw time.
-    pair_lights_up: Option<bool>,
-    /// Cancellation flag shared with the background pairing thread.
+
+    pair_latch: PairLatch,
+
+    auto_transport: AutoTransport,
+
     pair_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// True once the public-IP lookup failed (no curl/offline) — stops retrying.
+
     relay_hint_failed: bool,
-    /// Previous (Host, Internet, transport) toggle state — a change clears
-    /// stale log lines ("Hosting on your LAN" etc.) so each mode's hints
-    /// match its state. The transport discriminates LAN vs Steam even when
-    /// pair_internet coincides.
+
     pair_last_toggles: Option<(bool, bool, u8)>,
-    /// Joiner's consecutive failed pairing attempts. The third closes the
-    /// tunnel (lenient mode: one/two failures keep the previous tunnel).
+
     pair_attempt: u8,
-    /// Honest-outcome banner: persists after the tunnel was closed by the
-    /// 3-strike rule, until the next pairing run replaces it.
-    pair_outcome: Option<(bool, String)>, // (was_success, message)
-    // --- Friends-list dropdown (Joiner + Via Steam) ---
-    /// Fetched friend list (names + Portal 2 tag from persona pushes).
-    friends: Vec<p2_bridge_core::steam_chat::FriendEntry>,
-    /// Index into `friends` the user picked (None = manual entry).
-    friend_sel: Option<usize>,
-    /// True = show only friends currently playing Portal 2 in the dropdown.
-    friends_p2_only: bool,
-    /// In-flight fetch receiver; None = idle.
-    friends_rx: Option<std::sync::mpsc::Receiver<
-        Result<Vec<p2_bridge_core::steam_chat::FriendEntry>, String>,
-    >>,
-    /// True once a fetch failed this toggle-session (stops retry loops).
-    friends_failed: bool,
-    /// When the last fetch attempt started — debounces double-spawns and
-    /// spaces retries (a fetch fired before the Steam CM bypass route
-    /// exists is doomed; retrying once the bypass is up recovers it).
-    friends_last_try: Option<std::time::Instant>,
+
+    pair_outcome: Option<(bool, String)>,
+
+    invite_pair_rx: Option<
+        std::sync::mpsc::Receiver<p2_middleware::pairing_app::PairMsg>,
+    >,
+
+    invite_seen: bool,
+
+    invite_negotiating: bool,
+
+    invite_blocked_reason: Option<String>,
+
+    manual_expander_open: bool,
 }
 
 impl App {
@@ -471,17 +424,23 @@ impl App {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(10.0, 10.0);
         style.spacing.button_padding = egui::vec2(14.0, 8.0);
-        // Item 4: the default "small" text (~9 pt) is hard to read. Raise it
-        // globally to 13 pt — clearly below the 34 pt headline fields but
-        // comfortable for the average user. Applies to every ui.small()
-        // call, so hints/statuses grow consistently (item 5).
+
         style.text_styles.insert(
             egui::TextStyle::Small,
             egui::FontId::proportional(13.0),
         );
         cc.egui_ctx.set_style(style);
 
-        // Splice 1: Module import already added above (use p2_middleware::tunnel_setup;)
+        let slot_guard = p2_middleware::slot::acquire();
+        let slot = slot_guard.as_ref().map(|g| g.slot()).unwrap_or(0);
+        if slot > 0 {
+            eprintln!(
+                "[startup] instance slot {slot}: settings {}, bridge port {}, relay port {}",
+                std::env::var("P2_MIDDLEWARE_SETTINGS").unwrap_or_default(),
+                27017 + slot as u16,
+                27050 + slot as u16
+            );
+        }
 
         let mut app = Self {
             settings: Settings::load().unwrap_or_else(|e| {
@@ -511,6 +470,8 @@ impl App {
             last_qr: None,
             router_override,
             headless_iface: None,
+            slot_guard,
+            tunnel_claim: None,
             pair_role_host: true,
             pair_internet: false,
             pair_transport: 0,
@@ -521,31 +482,77 @@ impl App {
             pair_log: Vec::new(),
             pair_summary: None,
             relay_stop: None,
-            relay_port: p2_bridge_core::rendezvous::DEFAULT_RELAY_PORT,
+            relay_port: p2_bridge_core::rendezvous::DEFAULT_RELAY_PORT + u16::from(slot),
             relay_bind_rx: None,
             relay_hint: None,
             public_ip: None,
             relay_hint_rx: None,
             pair_code_live: None,
-            pair_lights_up: None,
+            pair_latch: PairLatch::None,
+            auto_transport: AutoTransport::Unknown,
             pair_cancel: None,
             relay_hint_failed: false,
             pair_last_toggles: None,
             pair_attempt: 0,
             pair_outcome: None,
-            friends: Vec::new(),
-            friend_sel: None,
-            friends_p2_only: false,
-            friends_rx: None,
-            friends_failed: false,
-            friends_last_try: None,
+            invite_pair_rx: None,
+            invite_seen: false,
+            invite_negotiating: false,
+            invite_blocked_reason: None,
+            manual_expander_open: false,
         };
 
         if let Some(ip) = ps3 {
             app.settings.ps3_ip = ip;
         }
 
-        // Splice 2: Orphan recovery for crashed previous sessions (Linux-only)
+        p2_middleware::pairing_app::publish_current_settings(app.settings.clone());
+
+        let startup_tunnel_is_real = app
+            .settings
+            .tunnel
+            .as_ref()
+            .is_some_and(|_| app.settings.tunnel_plan().is_ok())
+            && {
+
+                let lan_pair = app
+                    .settings
+                    .tunnel
+                    .as_ref()
+                    .and_then(|t| t.remote_ps3.trim().parse::<std::net::Ipv4Addr>().ok())
+                    .zip(
+                        app.settings
+                            .ps3_ip
+                            .trim()
+                            .parse::<std::net::Ipv4Addr>()
+                            .ok(),
+                    )
+                    .is_some_and(|(r, o)| {
+                        let (r, o) = (r.octets(), o.octets());
+                        (r[0] == 192 && r[1] == 168 && o[0] == 192 && o[1] == 168
+                            || r[0] == 172 && (16..=31).contains(&r[1]) && o[0] == 172 && o[1] == r[1]
+                            || r[0] == 10 && o[0] == 10)
+                            && r[2] == o[2]
+                    });
+                !lan_pair
+            };
+        if startup_tunnel_is_real {
+            if let Some(claim) = p2_middleware::tunnel_claim::try_claim() {
+                eprintln!("[startup] tunnel claim acquired — this instance owns the gameplay tunnel.");
+                app.tunnel_claim = Some(claim);
+            } else {
+                eprintln!(
+                    "[startup] [tunnel] present but another instance owns the machine's \
+                     tunnel — running direct/LAN this session."
+                );
+            }
+        } else if app.settings.tunnel.is_some() {
+            eprintln!(
+                "[startup] [tunnel] section is invalid or names a same-LAN console — \
+                 LAN-direct session, tunnel machinery not claimed."
+            );
+        }
+
         #[cfg(target_os = "linux")]
         {
             use std::path::Path;
@@ -554,9 +561,7 @@ impl App {
                 tunnel_setup::remove_steam_bypass();
                 tunnel_setup::remove_journalled();
             }
-            // A stranded Steam-bypass journal can exist WITHOUT the alias
-            // journal (e.g. a root-run crash during the friends-fetch's
-            // temporary bypass) — clean it unconditionally on startup.
+
             if Path::new(tunnel_setup::STEAM_STATE).exists() {
                 eprintln!("[startup] recovering stale Steam CM bypass route");
                 tunnel_setup::remove_steam_bypass();
@@ -565,7 +570,11 @@ impl App {
 
         app.discover();
 
-        // Explicit smoke mode never requests elevation or performs network cleanup.
+        app.invite_pair_rx =
+            Some(p2_middleware::pairing_app::start_invite_auto_pairing(
+                app.settings.clone(),
+            ));
+
         if !smoke {
             app.start_session();
         }
@@ -576,11 +585,6 @@ impl App {
         self.notice = text.into();
     }
 
-    /// Relaxed persistence: write the in-memory Settings to disk WITHOUT
-    /// the full validate() gate of Settings::save(). Used for remembering
-    /// the typed PS3 IP across restarts — the user's one typed value must
-    /// not be lost just because pc_ip/router are still blank and confirm()
-    /// hasn't completed. Never used for anything the strict path saves.
     fn persist_settings_relaxed(&mut self) {
         let Ok(path) = Settings::path() else {
             return;
@@ -591,33 +595,25 @@ impl App {
         match toml::to_string_pretty(&self.settings) {
             Ok(text) => {
                 let _ = std::fs::write(&path, text);
+
+                p2_middleware::pairing_app::publish_current_settings(
+                    self.settings.clone(),
+                );
             }
             Err(e) => eprintln!("[settings] relaxed save failed: {e}"),
         }
     }
 
-    // ---------------------------------------------------------------
-    // Embedded rendezvous relay (host machine = relay)
-    // ---------------------------------------------------------------
-
-    /// Start the embedded relay on a background thread. The host's pairing
-    /// flow then uses 127.0.0.1:<relay_port> as its rendezvous address.
-    /// REV 2: the bind RESULT is reported back through a channel — previously
-    /// a failed bind (e.g. a live tunnel wire holding UDP 27050) died
-    /// silently in the detached thread, and the user saw only the
-    /// downstream "no ACK from server" a few seconds later. Now the host
-    /// gets the actionable cause immediately.
     fn start_embedded_relay(&mut self) {
         if self.relay_stop.is_some() {
-            return; // already running
+            return;
         }
         let port = self.relay_port;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = stop.clone();
         let (bind_tx, bind_rx) = mpsc::channel::<Result<(), String>>();
         std::thread::spawn(move || {
-            // Bind failures carry an actionable message: a live wire holding
-            // the port means "Disconnect the tunnel first", not a mystery.
+
             if let Err(e) = p2_bridge_core::rendezvous::serve_relay_until(port, &stop_thread) {
                 let hint = if e.kind() == std::io::ErrorKind::AddrInUse {
                     format!(
@@ -634,15 +630,11 @@ impl App {
         });
         self.relay_stop = Some(stop);
         self.relay_bind_rx = Some(bind_rx);
-        // Public-IP hint is kicked off separately (see refresh_pair_context)
-        // so it also works BEFORE the Pair button is pressed.
+
         self.pair_log
             .push(format!("Relay listening locally on port {port} (host mode)."));
     }
 
-    /// Spawn the best-effort public-IP lookup (idempotent per run). The
-    /// result is CACHED: while `relay_hint` holds an address, no new lookup
-    /// is started — flipping toggles never re-triggers curl.
     fn spawn_public_ip_lookup(&mut self) {
         if self.relay_hint_rx.is_some()
             || self.relay_hint_failed
@@ -665,114 +657,33 @@ impl App {
         self.relay_hint_rx = Some(hint_rx);
     }
 
-    /// Friends-list fetch trigger (idempotent per toggle-session): a fresh
-    /// CM logon takes seconds, so at most one fetch is ever in flight and
-    /// a cached list or recorded failure stops further attempts. Clears
-    /// when the (role, transport) toggles move away from Joiner+Steam.
-    fn maybe_spawn_friends_fetch(&mut self) {
-        if self.friends_rx.is_some() || !self.friends.is_empty() {
-            return; // already fetching / already have a list
-        }
-        // Debounce + retry pacing. A fetch that starts BEFORE the Steam CM
-        // bypass route exists (VPN still owning the default route) is
-        // doomed to starve — the field-test log showed exactly that, and
-        // the old permanent `friends_failed` sticker then killed the
-        // dropdown for the whole toggle-session even after the bypass
-        // came up. Now: space attempts 15 s apart instead. It also fixes
-        // the observed double-spawn (two fetch threads 3 ms apart).
-        if let Some(last) = self.friends_last_try {
-            if last.elapsed() < std::time::Duration::from_secs(15) {
-                return;
-            }
-        }
-        // Needs the same sign-in credential as Steam pairing itself.
-        let Some(auth) = &self.authorization else {
-            return; // dropdown simply stays empty until signed in
-        };
-        self.friends_last_try = Some(std::time::Instant::now());
-        self.friends_failed = false; // a fresh attempt clears the sticker
-        self.friends_rx = Some(p2_middleware::pairing_app::start_fetch_friends(auth));
-    }
-
-    /// Per-frame context refresh (item 1+2): keep the displayed joiner
-    /// address in sync with the Host/Internet toggles. Runs in the UI
-    /// thread before draw; safe because it only spawns a lookup when the
-    /// toggle combination demands one and none is in flight.
     fn refresh_pair_context(&mut self) {
-        // The PUBLIC port the joiner must dial: the VPN/router mapping's
-        // public side ([tunnel].advertised_port) when configured — it maps
-        // to local 27050 — otherwise 27050 itself (clean port-forward).
-        // The relay binds LOCAL 27050 either way; only the dial-side port
-        // differs. Read fresh each use so a post-pairing settings reload
-        // is reflected.
-        // The PUBLIC dial-side port is computed where it is used (the hint
-        // display and start_pairing both derive it from [tunnel].advertised_port).
 
-        if (self.pair_role_host && self.pair_internet)
-            || self.pair_transport == 2
+        if (self.pair_internet)
+            || p2_bridge_core::invite_pairing::pending().is_some()
         {
-            // Host/Internet: the joiner needs our public ip:PUBLIC port.
-            // Steam mode: BOTH sides need their public endpoint stated
-            // (chat carries no observed address), so fetch it regardless
-            // of role.
-            // The PUBLIC port is the VPN's advertised_port (the mapping's
-            // public side -> local 27050) when a tunnel config exists;
-            // 27050 itself only for clean, port-forwarded Internet hosts.
+
             self.spawn_public_ip_lookup();
         }
-        // Friends-list dropdown: only the JOINER in Steam mode needs it,
-        // and only once per toggle-session (cached list, one fetch).
-        if !self.pair_role_host && self.pair_transport == 2 && !self.pair_busy {
-            self.maybe_spawn_friends_fetch();
-        }
-        // The PUBLIC dial-side port (see start_pairing for rationale).
+
         let advertised_public_port = self
             .settings
             .tunnel
             .as_ref()
             .and_then(|t| t.advertised_port)
-            .unwrap_or(p2_bridge_core::rendezvous::DEFAULT_RELAY_PORT);
-        // A toggle change switches MODE: every message, log line, code and
-        // leftover state from the previous mode is stale and must not leak
-        // into the new one ("Hosting on your LAN", relay notes, banners …).
+            .unwrap_or(self.relay_port);
+
         let toggles_now = (self.pair_role_host, self.pair_internet, self.pair_transport);
         if self.pair_last_toggles.is_some_and(|prev| prev != toggles_now) && !self.pair_busy {
             self.pair_log.clear();
             self.pair_code_live = None;
             self.pair_summary = None;
-            self.pair_lights_up = None;
-            self.pair_attempt = 0; // mode switch = fresh slate, no carried strikes
-            self.pair_outcome = None; // outcome banner never crosses toggle states
-            self.notice.clear(); // the notice bar is mode-chatter too
-            self.relay_hint_failed = false; // a failed lookup deserves a retry in a new mode
-            // CACHE FIX (2026-12-04, user-requested): the friends list is
-            // NOT mode-state — it is a per-sign-in fact (who your Steam
-            // friends are does not change when you flip Host/Joiner or
-            // LAN/Internet/Steam). Previously every toggle change wiped it
-            // and re-ran the whole fetch cascade — wasteful and slow. Now
-            // the list survives toggle changes; it is cleared ONLY on sign-
-            // out (forget()) or app restart. friend_sel/friends_p2_only
-            // likewise persist as the user's viewing preferences.
-            //
-            // IN-FLIGHT RECEIVER FIX (same day, field-found): friends_rx is
-            // deliberately NOT cleared here anymore. Clearing it killed the
-            // fetch spawned THIS VERY FRAME by the block above (spawn runs
-            // before the toggle-change branch), so switching to Joiner+
-            // Steam produced 15 s of spinner-less dead air (debounce),
-            // then a pointless second full cascade — and the first worker's
-            // result was lost entirely when its receiver dropped. The
-            // fetch's outcome is wanted in every mode; only forget() drops it.
-            self.friends_failed = false; // a cached list exists: no failure state either
-            // Role change swaps the input fields' meaning (code vs. host
-            // address): a remembered joiner entry is meaningless for a host
-            // and vice versa.
-            // TRANSPORT CHANGE (leak fix, 2026-12-04): the relay field's
-            // MEANING changes with the transport — SteamID (Steam) vs
-            // ip:port (Internet) vs host LAN IP (LAN). A value carried
-            // across modes is wrong there (field-reported: the picked
-            // SteamID showed up in the "Host:" field after toggling to
-            // LAN/Internet). Role switches keep the full wipe; transport
-            // switches clear the destination field so nothing crosses.
+            self.pair_latch = PairLatch::None;
+            self.pair_attempt = 0;
+            self.pair_outcome = None;
+            self.notice.clear();
+            self.relay_hint_failed = false;
+
             if let Some((prev_host, _, prev_transport)) = self.pair_last_toggles {
                 if prev_host != self.pair_role_host {
                     self.pair_code.clear();
@@ -783,13 +694,12 @@ impl App {
             }
         }
         self.pair_last_toggles = Some(toggles_now);
-        // Drain the embedded relay's bind result: on AddrInUse the user
-        // must know WHY pairing will die in ~5 s (wire holds the port).
+
         if self.relay_bind_rx.is_some() {
             let rx = self.relay_bind_rx.take().unwrap();
             match rx.try_recv() {
                 Ok(Ok(())) => {
-                    self.relay_bind_rx = None; // bind succeeded — done
+                    self.relay_bind_rx = None;
                 }
                 Ok(Err(hint)) => {
                     self.relay_bind_rx = None;
@@ -798,78 +708,44 @@ impl App {
                     self.note("Relay failed to start — see the pairing log.");
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.relay_bind_rx = Some(rx); // still starting up
+                    self.relay_bind_rx = Some(rx);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.relay_bind_rx = None; // thread died without reporting
+                    self.relay_bind_rx = None;
                 }
             }
         }
         if self.relay_hint_rx.is_some() {
-            // take() avoids borrowing self.relay_hint_rx across the match.
+
             let rx = self.relay_hint_rx.take().unwrap();
             match rx.try_recv() {
                 Ok(Some(ip)) => {
-                    self.relay_hint = Some(format!(
-                        "{ip}:{advertised_public_port}"
-                    ));
-                    // Also cache the raw public IP: the host self-reports
-                    // its FULL public wire endpoint inside the encrypted
-                    // payload (loopback-poisoning fix), and that report
-                    // must use the same public port as the display.
+
+                    let endpoint = format!("{ip}:{advertised_public_port}");
+                    self.relay_hint = Some(endpoint.clone());
+
                     self.public_ip = Some(ip);
+
+                    p2_middleware::pairing_app::set_invite_auto_hint(Some(endpoint));
                 }
                 Ok(None) => {
-                    // Lookup thread finished without a usable IP (no curl?).
+
                     self.relay_hint_failed = true;
+
+                    p2_middleware::pairing_app::set_invite_auto_hint(None);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // Still in flight: put the receiver back and wait.
+
                     self.relay_hint_rx = Some(rx);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.relay_hint_failed = true;
-                }
-            }
-        }
-        // Leaving Host/Internet (or reaching it later): nothing to retract
-        // here — draw() renders the address only in that toggle state.
 
-        // Friends-list fetch drain: same receive discipline as the public-
-        // IP lookup — take() the receiver, match once, put back on Empty.
-        if self.friends_rx.is_some() {
-            let rx = self.friends_rx.take().unwrap();
-            match rx.try_recv() {
-                Ok(Ok(list)) => {
-                    self.friends = list;
-                    if self.friends.is_empty() {
-                        self.friends_failed = true; // don't refetch an empty list forever
-                    }
-                    // ONE-SHOT WINDOW GROW — RETIRED (two-column layout,
-                    // 2026-12-04): the pairing column is now a fixed-width
-                    // panel beside the network column, so the friends
-                    // dropdown can never overflow the window and no resize
-                    // is ever needed. window_grown is kept (unused) so the
-                    // struct field stays meaningful if layout changes again.                    // Success: drop any earlier fetch-error lines — the
-                    // dropdown works now, stale complaints would only confuse.
-                    self.pair_log.retain(|l| !l.contains("friends list"));
-                }
-                Ok(Err(hint)) => {
-                    self.friends_failed = true;
-                    // REPLACE, never accumulate: retries are expected
-                    // (pre-bypass attempts are doomed by design), so
-                    // exactly ONE current error line must show.
-                    self.pair_log.retain(|l| !l.contains("friends list"));
-                    self.pair_log.push(hint);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.friends_rx = Some(rx); // still fetching
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.friends_failed = true; // worker died without reporting
+                    p2_middleware::pairing_app::set_invite_auto_hint(None);
                 }
             }
         }
+
     }
 
     fn stop_embedded_relay(&mut self) {
@@ -877,18 +753,11 @@ impl App {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             self.pair_log.push("Relay stopped.".into());
         }
-        self.relay_bind_rx = None; // no longer interested in the bind result
+        self.relay_bind_rx = None;
         self.relay_hint_rx = None;
-        // relay_hint is deliberately KEPT: it is a cached fact about this
-        // machine's public IP, not relay-lifecycle state. Clearing it would
-        // force a fresh curl lookup on every toggle flip.
+
     }
 
-    // ---------------------------------------------------------------
-    // SPAKE2 pairing (GUI)
-    // ---------------------------------------------------------------
-
-    /// Start the pairing background thread (non-blocking for the UI).
     fn start_pairing(&mut self) {
         if self.pair_busy {
             return;
@@ -898,9 +767,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let reach = match self.pair_transport {
             2 => {
-                // Steam mode: chat carries no observed peer address, so BOTH
-                // sides must state their own public endpoint — kick the
-                // lookup regardless of role.
+
                 self.spawn_public_ip_lookup();
                 p2_middleware::pairing_app::Reach::Steam
             }
@@ -912,10 +779,7 @@ impl App {
         } else {
             p2_middleware::pairing_app::Role::Joiner
         };
-        // Host + Internet: the host machine IS the relay ("host machine =
-        // relay"): the embedded relay binds 0.0.0.0:<relay_port> and the
-        // host's own rendezvous traffic loops through 127.0.0.1. The joiner
-        // dials the host's PUBLIC ip:port (router port-forward needed).
+
         if role == p2_middleware::pairing_app::Role::Host
             && reach == p2_middleware::pairing_app::Reach::Internet
         {
@@ -926,35 +790,64 @@ impl App {
         } else {
             Some(self.pair_code.trim().to_string())
         };
-        // On the LAN-join path this field carries the host PC's LAN IP
-        // instead of a relay address — one field, context-dependent label.
+
         let mut relay = self.pair_relay.trim().to_string();
         if role == p2_middleware::pairing_app::Role::Host
             && reach == p2_middleware::pairing_app::Reach::Internet
             && self.relay_stop.is_some()
         {
-            // Host machine = relay: the embedded relay is local, so the
-            // host's own rendezvous traffic loops through loopback.
+
             relay = format!("127.0.0.1:{}", self.relay_port);
         }
-        // REV 3 loopback fix: the host self-reports its TRUE public wire
-        // endpoint inside the encrypted payload. Without this, the relay's
-        // MATCH tells the joiner "host is at 127.0.0.1" (the host REGISTERed
-        // over loopback) and the joiner's wire_peer would point at itself.
-        // The hint must have been fetched (relay_hint) — if curl failed we
-        // still pair, but log loudly that the joiner's tunnel may misdirect.
-        // The PUBLIC port the joiner must dial: the VPN/router mapping's
-        // public side ([tunnel].advertised_port) when configured — it maps
-        // to local 27050 — otherwise 27050 itself (clean port-forward).
-        // The relay binds LOCAL 27050 either way; only the dial-side port
-        // differs. Read fresh each use so a post-pairing settings reload
-        // is reflected.
+
+        if role == p2_middleware::pairing_app::Role::Joiner
+            && reach == p2_middleware::pairing_app::Reach::Internet
+        {
+
+            if self.public_ip.is_none() {
+                self.pair_log.push(
+                    "Public IP still unknown (lookup in flight or failed) — \
+                     same-PC host detection is OFF for this attempt. If the \
+                     host window runs on THIS PC, pairing may stall; retry \
+                     once the public IP shows in the address panel."
+                        .into(),
+                );
+            }
+            if let (Some(entered_ip), Some(own_ip), Some(port)) = (
+                relay.split(':').next().map(str::trim),
+                self.public_ip.as_deref().map(str::trim),
+                relay.split(':').nth(1).and_then(|p| p.parse::<u16>().ok()),
+            ) {
+                if !entered_ip.is_empty() && entered_ip == own_ip {
+                    let relay_is_local = std::net::UdpSocket::bind(("127.0.0.1", port))
+                        .map(|_| false)
+                        .unwrap_or(true);
+                    if relay_is_local {
+                        self.pair_log.push(format!(
+                            "Host address {entered_ip} is this PC's own public \
+                             IP and the host relay is local — connecting via \
+                             loopback instead of the VPN hairpin."
+                        ));
+                        relay = format!("127.0.0.1:{port}");
+                    } else {
+                        self.pair_log.push(format!(
+                            "Host address {entered_ip} is shared with this PC \
+                             (same NAT) but the host relay is on another \
+                             machine — dialing as entered. If pairing stalls, \
+                             use the LAN option with the host PC's LAN IP."
+                        ));
+
+                    }
+                }
+            }
+        }
+
         let advertised_public_port = self
             .settings
             .tunnel
             .as_ref()
             .and_then(|t| t.advertised_port)
-            .unwrap_or(p2_bridge_core::rendezvous::DEFAULT_RELAY_PORT);
+            .unwrap_or(self.relay_port);
 
         let public_hint = if (role == p2_middleware::pairing_app::Role::Host
             && reach == p2_middleware::pairing_app::Reach::Internet)
@@ -977,11 +870,7 @@ impl App {
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.pair_cancel = Some(cancel.clone());
-        // Steam mode: own sign-in credential for the standalone chat session.
-        // Authorization intentionally lacks Clone (zeroizes on drop), so the
-        // snapshot travels by hardened duplication — its supported path;
-        // duplicate_hardened() wraps the round-trip buffer in Zeroizing so
-        // BOTH tokens are wiped after deserialization.
+
         let steam_auth = if reach == p2_middleware::pairing_app::Reach::Steam {
             match &self.authorization {
                 Some(a) => Some(a.duplicate_hardened()),
@@ -1008,38 +897,239 @@ impl App {
         self.pair_rx = Some(rx);
         self.pair_busy = true;
         self.pair_code_live = None;
-        self.pair_lights_up = None;
+        self.pair_latch = PairLatch::None;
         self.note("Pairing started…");
     }
 
     fn cancel_pairing(&mut self) {
-        // Real cancellation: set the flag the background thread polls in its
-        // accept/recv loops, then detach. The thread returns Cancelled and
-        // its channel is dropped unheard.
+
         if let Some(flag) = &self.pair_cancel {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.pair_cancel = None;
-        // Host+Internet pairing cancelled: also tear down the embedded relay.
+
         self.stop_embedded_relay();
         self.pair_rx = None;
         self.pair_busy = false;
-        // Reset the big display fields so a cancelled run leaves no stale
-        // code/address on screen (item 2).
+
         self.pair_code_live = None;
-        self.pair_lights_up = None;
+        self.pair_latch = PairLatch::Failed("Cancelled.".into());
         self.pair_outcome =
             Some((false, "Cancelled.".into()));
         self.note("Pairing cancelled.");
     }
 
-    /// Drain PairMsgs from the background thread into the UI log.
+    fn pair_phase(&self) -> (Color32, &'static str, Option<&str>) {
+        use p2_middleware::pairing_app::{
+            consoles_connected_pub, lan_direct_active_pub, tunnel_health_alive,
+        };
+        if tunnel_health_alive() {
+            return (GREEN, "Paired — tunnel live", None);
+        }
+        if lan_direct_active_pub() {
+            return (GREEN, "Direct — same LAN", None);
+        }
+        if consoles_connected_pub() {
+            return (GREEN, "Connected — consoles in session", None);
+        }
+        if self.pair_busy {
+            return (AMBER, "Pairing…", None);
+        }
+        if self.invite_negotiating {
+            return (AMBER, "Pairing… (game invite)", None);
+        }
+        if let Some(reason) = &self.invite_blocked_reason {
+            return (AMBER, "Waiting", Some(reason.as_str()));
+        }
+        if self.invite_seen {
+            return (AMBER, "Invite received", None);
+        }
+        match &self.pair_latch {
+            PairLatch::Paired => (GREEN, "Paired", None),
+            PairLatch::Failed(_) | PairLatch::Expired => (RED, "Failed", None),
+            PairLatch::None => (GRAY, "Idle", None),
+        }
+    }
+
+    fn pair_in_flight(&self) -> bool {
+        self.pair_busy || self.invite_negotiating
+    }
+
+    fn detect_auto_transport(&mut self) {
+        use p2_middleware::pairing_app::{lan_direct_active_pub, tunnel_health_alive};
+        self.auto_transport = if lan_direct_active_pub() {
+            AutoTransport::Lan
+        } else if tunnel_health_alive() {
+            AutoTransport::Steam
+        } else {
+            match self.auto_transport {
+
+                AutoTransport::Lan | AutoTransport::Steam => self.auto_transport,
+                AutoTransport::Unknown => AutoTransport::Steam,
+            }
+        };
+    }
+
+    fn pair_connection_established(&self) -> bool {
+        use p2_middleware::pairing_app::{
+            consoles_connected_pub, lan_direct_active_pub, tunnel_health_alive,
+        };
+        tunnel_health_alive()
+            || lan_direct_active_pub()
+            || consoles_connected_pub()
+            || self.pair_latch == PairLatch::Paired
+    }
+
+    fn reset_pairing(&mut self) {
+
+        let _ = p2_middleware::pairing_app::invalidate_tunnel_settings();
+        if let Some(s) = p2_middleware::pairing_app::current_merged_settings()
+            .or_else(|| Settings::load().ok())
+        {
+            self.settings = s;
+        }
+        self.pair_latch = PairLatch::None;
+        self.pair_outcome = None;
+        self.pair_summary = None;
+        self.pair_code_live = None;
+        self.pair_log.clear();
+        self.pair_attempt = 0;
+        self.invite_seen = false;
+        self.invite_negotiating = false;
+        self.invite_blocked_reason = None;
+        self.note("Pairing reset. The next game invite pairs freshly.");
+    }
+
     fn poll_pairing(&mut self) {
-        // Per-frame toggle-driven context refresh (public IP etc.).
+
         self.refresh_pair_context();
 
-        // Legacy hint-drain path is superseded by refresh_pair_context; the
-        // log note about the joiner address moves to draw() text.
+        if self.invite_pair_rx.is_some() {
+            let rx = self.invite_pair_rx.take().unwrap();
+            match rx.try_recv() {
+                Ok(msg) => {
+                    self.invite_pair_rx = Some(rx);
+                    match msg {
+                        p2_middleware::pairing_app::PairMsg::Progress(line) => {
+                            self.pair_log.push(line.clone());
+                            if self.pair_log.len() > 12 {
+                                self.pair_log.remove(0);
+                            }
+
+                        }
+                        p2_middleware::pairing_app::PairMsg::Invite(phase) => {
+                            use p2_middleware::pairing_app::InvitePhase;
+                            match phase {
+                                InvitePhase::Detected(reason) => {
+                                    self.invite_seen = true;
+                                    self.detect_auto_transport();
+                                    self.invite_blocked_reason = reason;
+                                    if self.invite_blocked_reason.is_some() {
+                                        self.manual_expander_open = true;
+                                    }
+                                }
+                                InvitePhase::Negotiating => {
+                                    self.invite_seen = true;
+                                    self.invite_negotiating = true;
+                                    self.invite_blocked_reason = None;
+                                }
+                                InvitePhase::Expired => {
+                                    self.invite_seen = false;
+                                    self.invite_negotiating = false;
+                                    self.invite_blocked_reason = None;
+                                    self.pair_latch = PairLatch::Expired;
+                                    self.manual_expander_open = true;
+                                }
+                                InvitePhase::SkippedLive => {
+                                    self.invite_seen = false;
+                                    self.invite_negotiating = false;
+                                    self.invite_blocked_reason = None;
+                                }
+                            }
+                        }
+                        p2_middleware::pairing_app::PairMsg::Code(c) => {
+
+                            self.pair_code_live = Some(c);
+                        }
+                        p2_middleware::pairing_app::PairMsg::Done(result) => {
+
+                            self.invite_seen = false;
+                            self.invite_negotiating = false;
+                            self.invite_blocked_reason = None;
+                            match result {
+                                Ok(summary) => {
+                                    self.pair_attempt = 0;
+                                    self.pair_latch = PairLatch::Paired;
+                                    self.pair_outcome =
+                                        Some((true, "Paired (game invite) — tunnel active.".into()));
+                                    self.manual_expander_open = false;
+                                    self.note("Paired via game invite. The tunnel is active.");
+                                    self.pair_summary = Some(summary);
+
+                                    if let Some(s) =
+                                        p2_middleware::pairing_app::current_merged_settings()
+                                            .or_else(|| Settings::load().ok())
+                                    {
+                                        self.settings = s;
+                                    }
+
+                                    if self.settings.tunnel.is_some()
+                                        && !p2_middleware::tunnel_claim::claimed()
+                                    {
+                                        match p2_middleware::tunnel_claim::try_claim() {
+                                            Some(claim) => {
+                                                eprintln!(
+                                                    "[invite] tunnel claim acquired — this instance owns the gameplay tunnel."
+                                                );
+                                                self.tunnel_claim = Some(claim);
+                                            }
+                                            None => {
+                                                self.pair_log.push(if p2_middleware::pairing_app::lan_direct_active_pub() {
+                                                    "LAN/direct mode — no tunnel is needed for LAN play.".into()
+                                                } else {
+                                                    "The other running window owns this PC's \
+                                                     single internet-tunnel slot — pair when \
+                                                     it disconnects, or run only one window."
+                                                        .into()
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+
+                                    let failed_with_live_connection =
+                                        self.pair_connection_established();
+                                    if failed_with_live_connection {
+                                        self.pair_log.push(format!(
+                                            "Invite pairing aborted (lobby ended) — connection still working: {e}"
+                                        ));
+                                        if self.pair_log.len() > 12 {
+                                            self.pair_log.remove(0);
+                                        }
+                                    } else {
+                                        self.pair_latch =
+                                            PairLatch::Failed(e.clone());
+
+                                        self.manual_expander_open = true;
+                                        self.pair_log.push(format!("Invite pairing: {e}"));
+                                        if self.pair_log.len() > 12 {
+                                            self.pair_log.remove(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.invite_pair_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.invite_pair_rx = None;
+                }
+            }
+        }
 
         let Some(rx) = &self.pair_rx else { return };
         let mut done: Option<p2_middleware::pairing_app::PairMsg> = None;
@@ -1054,44 +1144,67 @@ impl App {
                 p2_middleware::pairing_app::PairMsg::Code(c) => {
                     self.pair_code_live = Some(c);
                 }
+
+                p2_middleware::pairing_app::PairMsg::Invite(_) => {}
                 other @ p2_middleware::pairing_app::PairMsg::Done(_) => done = Some(other),
             }
         }
         if let Some(p2_middleware::pairing_app::PairMsg::Done(result)) = done {
             self.pair_rx = None;
             self.pair_busy = false;
-            // The embedded relay's job ends with the pairing either way; the
-            // tunnel itself does not use it.
+
             self.stop_embedded_relay();
             match result {
                 Ok(summary) => {
-                    self.pair_attempt = 0; // fresh success forgives past strikes
-                    self.pair_lights_up = Some(true);
+                    self.pair_attempt = 0;
+                    self.pair_latch = PairLatch::Paired;
                     self.pair_outcome =
                         Some((true, "Paired — tunnel active, fresh key.".into()));
-                    // The notice bar must not keep saying "Pairing started…"
-                    // after the outcome is final: refresh it to match.
+
                     self.note("Paired. The tunnel is active.");
-                    // The outcome banner carries the success message; the log
-                    // only held interim status ("waiting for the joiner…"),
-                    // which is stale and confusing once pairing has SUCCEEDED.
+
                     self.pair_log.clear();
                     self.pair_summary = Some(summary);
-                    // Reload settings so the new [tunnel] section shows up /
-                    // takes effect on the next Bridge::start.
-                    match Settings::load() {
-                        Ok(s) => self.settings = s,
-                        Err(e) => self.note(format!("Reload settings failed: {e}")),
+
+                    match p2_middleware::pairing_app::current_merged_settings()
+                        .or_else(|| Settings::load().ok())
+                    {
+                        Some(s) => self.settings = s,
+                        None => self.note("Reload settings failed after pairing."),
+                    }
+
+                    if self.settings.tunnel.is_some()
+                        && !p2_middleware::tunnel_claim::claimed()
+                    {
+                        match p2_middleware::tunnel_claim::try_claim() {
+                            Some(claim) => {
+                                eprintln!("[pairing] tunnel claim acquired — this instance owns the gameplay tunnel.");
+                                self.tunnel_claim = Some(claim);
+                            }
+                            None => {
+
+                                self.pair_log.push(if p2_middleware::pairing_app::lan_direct_active_pub() {
+                                    "LAN/direct mode — no tunnel is needed for LAN play.".into()
+                                } else {
+                                    "The other running window owns this PC's \
+                                     single internet-tunnel slot — pair when \
+                                     it disconnects, or run only one window."
+                                        .into()
+                                });
+                                eprintln!(
+                                    "[pairing] tunnel claim LOST — direct/LAN mode this session."
+                                );
+                            }
+                        }
                     }
                 }
                 Err(e) => {
-                    self.pair_lights_up = Some(false);
-                    // The banner (pair_outcome) and the notice bar carry the
-                    // result; the log must not repeat the error text.
+                    self.pair_latch = PairLatch::Failed(e.clone());
+
+                    self.manual_expander_open = true;
+
                     self.note(e);
-                    // 3-strike rule (JOINER only): the third consecutive
-                    // failure closes the tunnel. Hosts wait rather than
-                    // retry, so strikes don't apply to them.
+
                     if !self.pair_role_host {
                         self.pair_attempt += 1;
                         if self.pair_attempt >= 3 {
@@ -1103,15 +1216,17 @@ impl App {
                                  Pair successfully with the host to re-establish it."
                                     .into(),
                             ));
-                            // The banner carries the consequence; the log only
-                            // the raw fact. One line each, no repetition.
+
                             self.pair_log.push(
                                 "Tunnel closed after 3 failed attempts.".into(),
                             );
-                            match Settings::load() {
-                                Ok(s) => self.settings = s,
-                                Err(e2) => {
-                                    self.note(format!("Reload settings failed: {e2}"))
+
+                            match p2_middleware::pairing_app::current_merged_settings()
+                                .or_else(|| Settings::load().ok())
+                            {
+                                Some(s) => self.settings = s,
+                                None => {
+                                    self.note("Reload settings failed after tunnel close.")
                                 }
                             }
                         } else {
@@ -1119,8 +1234,7 @@ impl App {
                                 false,
                                 format!("Attempt {}/3 failed.", self.pair_attempt),
                             ));
-                            // The banner shows the count; the log line is the
-                            // practical guidance only, no repetition.
+
                             self.pair_log.push(
                                 "The previous tunnel keeps working. \
                                  Retry with the correct code from the host."
@@ -1128,15 +1242,12 @@ impl App {
                             );
                         }
                     }
-                    // Lenient mode: in-memory settings stay untouched on
-                    // failures below the strike limit.
+
                 }
             }
         }
     }
 
-    /// Print the Steam Guard QR to stdout. Deduplicated: Challenge fires again on
-    /// every refresh, and reprinting each time would flood the terminal.
     fn print_qr(&mut self, url: &str) {
         if self.last_qr.as_deref() == Some(url) {
             return;
@@ -1170,13 +1281,7 @@ impl App {
     fn discover(&mut self) {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            // Linux: the PowerShell adapter discovery is Windows-only and
-            // returns an error here, which left the adapter dropdown absent
-            // (the GUI hid it whenever the list was empty). Detect via the
-            // same `ip` plumbing the headless path uses, producing the same
-            // Adapter shape so the dropdown and for_console() work as on
-            // Windows: every UP, non-loopback interface with an IPv4
-            // address and a default route (its "gateway").
+
             #[cfg(target_os = "linux")]
             {
                 let _ = tx.send(discover_adapters_linux());
@@ -1203,7 +1308,7 @@ impl App {
         if let Some(route) = &mut self.route {
             route.reset();
         }
-        // Splice 4a: Teardown tunnel alias on reset
+
         #[cfg(target_os = "linux")]
         tunnel_setup::remove_steam_bypass();
         #[cfg(target_os = "linux")]
@@ -1213,6 +1318,8 @@ impl App {
     fn forget(&mut self) {
         self.reset();
         self.authorization = None;
+
+        p2_middleware::pairing_app::set_invite_auto_auth(None);
         self.qr = None;
         if let Some(pending) = &self.approval {
             pending.cancel();
@@ -1227,8 +1334,6 @@ impl App {
         self.note("Scan the Steam Guard code to connect your account.");
     }
 
-    /// Resolve the LAN interface without going through `network::for_console`.
-    /// Sets `pc_ip`, `router_ip`, `prefix_len` and records the kernel index.
     fn confirm_headless(&mut self) -> bool {
         let ps3 = self.settings.ps3_ip.clone();
 
@@ -1272,14 +1377,7 @@ Check the PS3 address, or pass --iface explicitly."
             self.note(e);
             return false;
         }
-        // SPAKE2 ORDER OF OPERATIONS (reconciliation of the manual-setup-era
-        // gate): the [tunnel] section is written BY PAIRING — its absence
-        // at bridge start is the NORMAL pre-pairing state, not an error.
-        // The bridge comes up fully (relay + gateway + Steam sign-in +
-        // pairing + friends dropdown); the gameplay tunnel activates on the
-        // next Bridge::start after a successful pair writes the section.
-        // The old code hard-failed here ("Add a [tunnel] section") and left
-        // the whole app unusable until the user hand-edited settings.toml.
+
         if self.settings.tunnel.is_none() {
             println!(
                 "[headless] no [tunnel] section yet — relay-only mode. \
@@ -1313,12 +1411,7 @@ Check the PS3 address, or pass --iface explicitly."
 
         let ok = self.setup_tunnel_networking(&iface, &router);
         if !ok {
-            // NON-SUDO FIX: headless runs often launch without privileges.
-            // The manual sudo command is already printed above by
-            // setup_tunnel_networking. Degrade loudly instead of dying:
-            // Steam sign-in and pairing proceed, the PS3 tunnel stays
-            // unprovisioned until the sudo step is run or the app is
-            // restarted elevated. A privileged run never reaches this arm.
+
             eprintln!(
                 "[headless] DEGRADED: proceeding without the PS3 gateway tunnel — \
                  run the sudo command above (or restart with sudo) to enable it."
@@ -1330,23 +1423,18 @@ Check the PS3 address, or pass --iface explicitly."
         true
     }
 
-    /// Linux-only network surgery shared by BOTH confirm paths (headless and
-    /// GUI): Steam CM bypass route, tunnel alias, TPROXY divert, divert gate.
-    /// Previously this lived only inside confirm_headless(), so the GUI
-    /// confirm resolved the settings but never provisioned the alias/divert
-    /// — the gateway stayed grey because the helper had nothing to serve.
     #[cfg(target_os = "linux")]
     fn setup_tunnel_networking(&mut self, iface: &str, router: &str) -> bool {
-        // Steam CM bypass: Valve traffic exits via the ISP, not the VPN.
+
         match tunnel_setup::ensure_steam_bypass(router, iface) {            Ok(true) => println!(
                 "[tunnel-setup] Steam CM bypass active: {} via {} dev {}",
                 tunnel_setup::STEAM_CM_PREFIX,
                 router,
                 iface
             ),
-            Ok(false) => {} // already present (idempotent)
+            Ok(false) => {}
             Err(e) => {
-                // Same policy as the alias: non-fatal, name the manual fix.
+
                 let manual = format!(
                     "sudo ip route add {} via {} dev {}",
                     tunnel_setup::STEAM_CM_PREFIX,
@@ -1358,8 +1446,74 @@ Check the PS3 address, or pass --iface explicitly."
             }
         }
 
-        // Create tunnel alias if [tunnel] config exists
-        if let Some(ref t) = self.settings.tunnel {
+        let no_ufs_endpoint =
+            std::env::var("P2M_NO_UFS_ENDPOINT").ok().as_deref() == Some("1");
+        if no_ufs_endpoint {
+            println!(
+                "[tunnel-setup] NO-27056 EXPERIMENT: UFS redirect NOT installed (P2M_NO_UFS_ENDPOINT=1)"
+            );
+        } else if p2_middleware::slot::current() != 0 {
+
+            println!(
+                "[tunnel-setup] secondary instance (slot {}): UFS redirect not installed (primary owns dport 27056)",
+                p2_middleware::slot::current()
+            );
+        } else {
+            match tunnel_setup::ensure_ufs_redirect() {
+                Ok(true) => println!(
+                    "[tunnel-setup] UFS redirect active: PREROUTING tcp --dport 27056 REDIRECT -> :27056"
+                ),
+                Ok(false) => {}
+                Err(e) => {
+                    let manual =
+                        "sudo iptables -t nat -A PREROUTING -p tcp --dport 27056 -j REDIRECT --to-ports 27056";
+                    eprintln!("[headless] UFS redirect failed: {e}. Manual: {manual}");
+                    self.note(format!("UFS redirect unavailable. Manual: {manual}"));
+                }
+            }
+        }
+
+        let tunnel_config = if p2_middleware::tunnel_claim::claimed() {
+            self.settings.tunnel.as_ref()
+        } else {
+            if self.settings.tunnel.is_some() {
+                eprintln!(
+                    "[tunnel-setup] [tunnel] present but UNCLAIMED on this machine — \
+                     skipping alias/divert provisioning; running direct/LAN."
+                );
+                self.note(
+                    "Direct/LAN mode: the gameplay tunnel is owned by the other \
+                     running instance (or inactive). LAN play needs no tunnel.",
+                );
+            }
+            None
+        };
+
+        let same_lan_pair = tunnel_config.is_some_and(|t| {
+            let remote = t.remote_ps3.trim();
+            let own = self.settings.ps3_ip.trim();
+            let (Ok(r), Ok(o)) = (
+                remote.parse::<std::net::Ipv4Addr>(),
+                own.parse::<std::net::Ipv4Addr>(),
+            ) else {
+                return false;
+            };
+            let (r, o) = (r.octets(), o.octets());
+            (r[0] == 192 && r[1] == 168 && o[0] == 192 && o[1] == 168
+                || r[0] == 172 && (16..=31).contains(&r[1]) && o[0] == 172 && o[1] == r[1]
+                || r[0] == 10 && o[0] == 10)
+                && r[2] == o[2]
+        });
+        if same_lan_pair {
+            eprintln!(
+                "[tunnel-setup] remote PS3 {} shares this LAN with PS3 {} — \
+                 LAN-direct mode: alias/TPROXY divert skipped (no tunnel needed).",
+                self.settings.tunnel.as_ref().map(|t| t.remote_ps3.clone()).unwrap_or_default(),
+                self.settings.ps3_ip
+            );
+            return true;
+        }
+        if let Some(ref t) = tunnel_config {
             let remote = match t.remote_ps3.parse::<std::net::Ipv4Addr>() {
                 Ok(ip) => ip,
                 Err(_) => {
@@ -1387,11 +1541,6 @@ t.remote_ps3
                 Err(e) => Some(e),
             };
 
-            // REV 3: the TPROXY divert makes unbound alias ports reach the
-            // catch-all instead of dying as ICMP port-unreachable. Now
-            // attempted unconditionally: ensure_tproxy_divert itself
-            // refuses when the alias isn't assigned, which converts an
-            // alias failure from "silent degrade" into a loud abort.
             let catch_all = t.catch_all_port.unwrap_or(27051);
             match tunnel_setup::ensure_tproxy_divert(remote, iface, catch_all) {
                 Ok(()) => println!(
@@ -1412,7 +1561,6 @@ alias = t.remote_ps3,
                 }
             }
 
-            // POINT A GATE — single source: bridge-core's ps3_tunnel.
             if !p2_bridge_core::ps3_tunnel::await_divert(remote, catch_all, 3) {
                 self.note("Divert gate failed: alias/divert not verifiably up. Aborting apply.");
                 return false;
@@ -1421,18 +1569,13 @@ alias = t.remote_ps3,
         true
     }
 
-    /// Windows: the alias/TPROXY/Steam-bypass provisioning does not apply
-    /// (no TPROXY on Windows; the tunnel uses the win_catch_all path).
-    /// Return true so confirm_headless() proceeds exactly as before this
-    /// method was extracted.
     #[cfg(not(target_os = "linux"))]
     fn setup_tunnel_networking(&mut self, _iface: &str, _router: &str) -> bool {
         true
     }
 
     fn confirm(&mut self) {
-        // Headless: the adapter list is empty on this host, so resolve the
-        // interface directly rather than relying on for_console().
+
         if self.headless && self.adapters.is_empty() {
             if self.confirm_headless() && self.authorization.is_none() && self.approval.is_none() {
                 self.approve();
@@ -1440,13 +1583,6 @@ alias = t.remote_ps3,
             return;
         }
 
-        // GUI on Linux: network::adapters() can come back EMPTY (the
-        // PowerShell-based discovery this port relies on is Windows-only),
-        // leaving the user stuck at "Enter a valid PS3 address" with no way
-        // forward. Fall back to the headless detector — it only needs the
-        // PS3 IP typed in the field and resolves iface/pc/router itself,
-        // exactly like the working headless flow. Applies only when the
-        // formal adapter list has nothing to offer.
         if self.adapters.is_empty() {
             if self.confirm_headless()
                 && self.authorization.is_none()
@@ -1480,8 +1616,6 @@ alias = t.remote_ps3,
         self.settings.router_ip = adapter.gateway.clone();
         self.settings.prefix_len = adapter.prefix;
 
-        // The adapter's gateway is unreliable while a VPN is up; an explicit
-        // --router wins over it.
         if let Some(forced) = self.router_override.clone() {
             self.settings.router_ip = forced;
         }
@@ -1494,35 +1628,18 @@ alias = t.remote_ps3,
             return;
         }
         if let Err(e) = self.settings.save_ignoring_invalid_tunnel() {
-            // Surface the OS reason (permission denied, path, ...) — a bare
-            // "could not save" left the non-sudo/root-owned-file case
-            // undiagnosable (issue 2).
+
             eprintln!("[confirm] settings save failed: {e}");
             self.note(format!("Could not save the PS3 address: {e}"));
             return;
         }
 
-        // Linux: the dropdown's adapter name is the kernel interface; run the
-        // same alias/divert/Steam-bypass provisioning the headless path
-        // performs, or the helper starts with nothing to serve and the
-        // gateway status never leaves grey.
-        // NON-SUDO FIX: when the provisioning fails because this process has
-        // no privileges (no elevated helper session), we no longer abort the
-        // whole confirm — Steam sign-in and player pairing never needed
-        // root. The manual sudo commands are surfaced (via note()) and the
-        // user proceeds in DEGRADED mode: confirmed=true, but the PS3
-        // gateway/tunnel stays down until they run the manual step or
-        // restart the app with sudo. Privileged runs succeed here and are
-        // entirely unaffected. Bridge::start is separately gated on the
-        // route helper being clean, so nothing privileged runs by accident.
         #[cfg(target_os = "linux")]
         {
             let iface = adapter.name.clone();
             self.headless_iface = Some((iface.clone(), adapter.index));
             if !self.setup_tunnel_networking(&iface, &self.settings.router_ip.clone()) {
-                // Non-root: degrade instead of dying. The notice from
-                // setup_tunnel_networking already carries the manual command;
-                // add the mode explanation and fall through to confirmed=true.
+
                 self.note(
                     "Proceeding WITHOUT the PS3 gateway (needs sudo): sign-in \
                      and pairing work; run the sudo command above (or restart \
@@ -1547,6 +1664,8 @@ alias = t.remote_ps3,
         self.close_failed = false;
         self.stop_bridge();
         self.authorization = None;
+
+        p2_middleware::pairing_app::set_invite_auto_auth(None);
         self.qr = None;
         if let Some(pending) = &self.approval {
             pending.cancel();
@@ -1566,18 +1685,14 @@ alias = t.remote_ps3,
             match result {
                 Ok(a) => {
                     self.adapters = a;
-                    // USER-FRIENDLINESS: pre-select a sensible adapter so the
-                    // dropdown opens with the right network highlighted.
-                    // Only ever fills a MISSING selection — an explicit user
-                    // pick is never overwritten.
+
                     if self.selected.is_none() {
                         self.selected = auto_select_adapter(&self.adapters, &self.settings.ps3_ip);
                     }
                 }
                 Err(e) => self.note(e),
             }
-            // Headless mode has no Confirm button, so drive it as soon as the
-            // adapter list lands. Fires exactly once, when discovery completes.
+
             if self.headless && !self.confirmed {
                 self.confirm();
             }
@@ -1619,6 +1734,14 @@ alias = t.remote_ps3,
                         match result {
                             Ok(auth) => {
                                 self.authorization = Some(auth);
+
+                                p2_middleware::pairing_app::set_invite_auto_auth(
+                                    self.authorization
+                                        .as_ref()
+                                        .map(|a| a.duplicate_hardened()),
+                                );
+
+                                self.spawn_public_ip_lookup();
                                 self.note("Steam approved.");
                                 if self.headless {
                                     println!(
@@ -1643,7 +1766,7 @@ alias = t.remote_ps3,
             .map(|r| r.events.try_iter().collect())
             .unwrap_or_default();
         for message in events {
-            eprintln!("[route] {message}"); // add this line, unconditional
+            eprintln!("[route] {message}");
             if self.headless {
                 eprintln!("[headless] {message}");
             }
@@ -1658,7 +1781,7 @@ alias = t.remote_ps3,
                     self.close_failed = self.closing;
                     self.closing = false;
                 }
-                // Preserve the specific error rather than replacing it with a generic failure.
+
                 if success {
                     self.note("App network settings cleaned up.");
                 }
@@ -1705,7 +1828,12 @@ alias = t.remote_ps3,
             && self.bridge.is_none()
             && self.route.as_ref().is_some_and(|r| r.clean())
         {
-            match Bridge::start(&self.settings, self.authorization.as_ref().unwrap()) {
+
+            let mut helper_settings = self.settings.clone();
+            if helper_settings.tunnel.is_some() && !p2_middleware::tunnel_claim::claimed() {
+                helper_settings.tunnel = None;
+            }
+            match Bridge::start(&helper_settings, self.authorization.as_ref().unwrap()) {
                 Ok(b) => {
                     if self.headless {
                         eprintln!("[headless] Bridge::start OK — waiting for ready()");
@@ -1735,7 +1863,16 @@ alias = t.remote_ps3,
                 .route
                 .as_mut()
                 .ok_or(())
-                .and_then(|r| r.apply(self.settings.clone(), index).map_err(|_| ()))
+                .and_then(|r| {
+
+                    let mut helper_settings = self.settings.clone();
+                    if helper_settings.tunnel.is_some()
+                        && !p2_middleware::tunnel_claim::claimed()
+                    {
+                        helper_settings.tunnel = None;
+                    }
+                    r.apply(helper_settings, index).map_err(|_| ())
+                })
             {
                 Ok(()) => self.applying = true,
                 Err(_) => {
@@ -1776,9 +1913,7 @@ impl eframe::App for App {
             .resizable(false)
             .default_width(430.0)
             .show(ctx, |ui| {
-            // One scroll area for the whole body: the Steam-Guard QR (200 px)
-            // plus the pairing section can exceed a small window without
-            // anything clipping or overlapping (observed on Windows).
+
             let _ = _frame;
             egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("P2 middleware");
@@ -1828,34 +1963,53 @@ impl eframe::App for App {
 
             ui.separator();
             ui.label("PS3 gateway");
+
+            let display_ip = if active {
+                self.settings.pc_ip.clone()
+            } else {
+
+                let idx = self
+                    .selected
+                    .or_else(|| auto_select_adapter(&self.adapters, &self.settings.ps3_ip))
+                    .or_else(|| self.adapters.first().map(|a| a.index));
+                self.adapters
+                    .iter()
+                    .find(|a| Some(a.index) == idx)
+                    .map(|a| a.address.clone())
+                    .unwrap_or_else(|| {
+                        let ip = self.settings.pc_ip.trim().to_string();
+                        if ip.is_empty() { "--".into() } else { ip }
+                    })
+            };
             ui.label(
-                RichText::new(if active {
-                    self.settings.pc_ip.as_str()
-                } else {
-                    "--"
-                })
-                .size(28.0)
-                .strong()
-                .color(if active { GREEN } else { GRAY }),
+                RichText::new(display_ip)
+                    .size(28.0)
+                    .strong()
+
+                    .color(if active {
+                        GREEN
+                    } else if self.confirmed {
+                        AMBER
+                    } else if self.gateway_failed {
+                        RED
+                    } else {
+                        GRAY
+                    }),
             );
-            ui.small("Set this as the PS3's gateway while the app is open. Restore it afterwards.");
+            ui.small(if active {
+                "Set this as the PS3's gateway while the app is open. Restore it afterwards."
+            } else {
+                "Preview from the selected network — set this as the PS3's gateway \
+                 (or on Confirm) and restore it afterwards."
+            });
 
             ui.separator();
             ui.label("PS3 IP address");
             ui.small("PS3: Network Settings > Settings and Connection Status List.");
-            // REV (non-sudo Linux fix): the field/button used to wait for the
-            // network helper to report clean — but when the helper cannot be
-            // started without elevation consent, `clean` never became true and
-            // Confirm was permanently dead. Typing an IP and saving settings
-            // needs no privileges; every privileged step further down
-            // (route.apply, Bridge::start) is STILL gated on clean(). So the
-            // gate here is only confirmed/closing — identical semantics on
-            // Windows, where the helper session is normally up instantly.
+
             ui.add_enabled_ui(!self.confirmed && !self.closing, |ui| {
                 ui.horizontal(|ui| {
-                    // Remember the typed PS3 IP across restarts (relaxed save,
-                    // no validate()): persist on lost_focus so closing the app
-                    // without a successful Confirm never loses the input.
+
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.settings.ps3_ip).desired_width(180.0),
                     );
@@ -1866,12 +2020,7 @@ impl eframe::App for App {
                         self.confirm();
                     }
                 });
-                // Network interface dropdown: ALWAYS visible when we have a
-                // list — previously it appeared only when auto-detection
-                // (for_console) FAILED, so on hosts where detection succeeds
-                // it looked "absent" (issue 1b). Auto-detection still takes
-                // precedence in confirm(); the dropdown is the explicit
-                // override. Identical behavior on Windows.
+
                 if !self.adapters.is_empty() {
                     egui::ComboBox::from_id_salt("adapter")
                         .selected_text(
@@ -1898,17 +2047,10 @@ impl eframe::App for App {
 
             ui.separator();
             ui.label("Steam account");
-            // FIXED LAYOUT: the toggle always occupies the right side of the
-            // section, QR or not, so nothing shifts when the QR appears or
-            // disappears. The QR column reserves its exact 200x200 rect
-            // unconditionally; with no QR it renders empty space instead.
+
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    // FIXED GEOMETRY (same trick as the pairing code cell):
-                    // reserve the exact QR rect unconditionally so the row
-                    // height never changes between QR-absent and QR-present,
-                    // then drop the image into the reserved space when one
-                    // arrives. Nothing on screen moves, ever.
+
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(200.0, 200.0), egui::Sense::hover());
                     if let Some(qr) = &self.qr {
@@ -1916,11 +2058,51 @@ impl eframe::App for App {
                             rect,
                             egui::Image::new(qr).fit_to_exact_size(egui::vec2(200.0, 200.0)),
                         );
+                    } else if let Some(auth) = &self.authorization {
+                        if !self.closing {
+
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, 8.0, GREEN);
+
+                        let c = rect.center();
+                        let s = 26.0;
+                        let stroke = egui::Stroke::new(10.0_f32, Color32::WHITE);
+
+                        let p1 = c + egui::vec2(-1.6 * s, 0.2 * s);
+                        let p2 = c + egui::vec2(-0.5 * s, 1.1 * s);
+                        let p3 = c + egui::vec2(1.4 * s, -1.0 * s);
+
+                        let r = stroke.width / 2.0;
+                        for p in [p1, p2, p3] {
+                            painter.circle_filled(p, r, Color32::WHITE);
+                        }
+                        painter.line_segment([p1, p2], stroke);
+                        painter.line_segment([p2, p3], stroke);
+
+                        painter.text(
+                            c + egui::vec2(0.0, 62.0),
+                            egui::Align2::CENTER_CENTER,
+                            "Signed In",
+                            egui::FontId::proportional(20.0),
+                            Color32::WHITE,
+                        );
+                        painter.text(
+                            c + egui::vec2(0.0, 84.0),
+                            egui::Align2::CENTER_CENTER,
+                            auth.account_name.as_str(),
+                            egui::FontId::proportional(13.0),
+                            Color32::WHITE,
+                        );
+                        }
                     }
-                    ui.small("Steam app > Steam Guard > Scan QR code");
+                    ui.small(if self.authorization.is_some() {
+                        "Connected to Steam"
+                    } else {
+                        "Steam app > Steam Guard > Scan QR code"
+                    });
                 });
                 ui.vertical(|ui| {
-                    // Signed-out = approval finished and no authorization.
+
                     let signed_out = self.approval.is_none() && self.authorization.is_none();
                     let mut engine = self.settings.sync_engine;
                     ui.add_enabled_ui(signed_out, |ui| {
@@ -1929,11 +2111,7 @@ impl eframe::App for App {
                             .changed()
                         {
                             self.settings.sync_engine = engine;
-                            // Persist when the basic settings are complete
-                            // (save() runs validate()). While the PS3/LAN
-                            // fields are still blank the in-memory value
-                            // simply rides along and is written by the next
-                            // confirm() save — no nagging mid-setup.
+
                             let _ = self.settings.save();
                         }
                     });
@@ -1943,8 +2121,8 @@ impl eframe::App for App {
                 });
             });
             ui.horizontal(|ui| {
-                if let Some(auth) = &self.authorization {
-                    ui.label(auth.account_name.as_str());
+
+                if self.authorization.is_some() {
                     if ui.button("Forget").clicked() {
                         self.forget();
                     }
@@ -1960,281 +2138,155 @@ impl eframe::App for App {
                 }
             });
 
-            // TWO-COLUMN LAYOUT (user-requested 2026-12-04): the left column
-            // ends here; the entire SPAKE2 pairing section is now the central
-            // panel on the right, so the window never needs to grow when the
-            // friends dropdown or QR appears.
-            }); // ScrollArea (left/network panel)
-            }); // SidePanel::left
+            });
+            });
 
-        // RIGHT COLUMN (central): Player pairing (SPAKE2) — Steam sign-in and
-        // pairing inputs side by side with the network/gateway column.
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                // Traffic-light circle: gray idle, amber busy, green paired,
-                // red failed — same visual grammar as the other status rows.
-                let (color, label) = match self.pair_lights_up {
-                    Some(true) => (GREEN, "Paired"),
-                    Some(false) => (RED, "Failed"),
-                    None if self.pair_busy => (AMBER, "Pairing…"),
-                    None => (GRAY, "Idle"),
-                };
+
+                let (color, label, extra) = self.pair_phase();
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 6.0, color);
                 ui.strong("Player pairing (SPAKE2)");
                 ui.label(RichText::new(label).color(color));
+
+                if let Some(reason) = extra {
+                    ui.label(RichText::new(format!("— {reason}")).small().color(AMBER));
+                }
+
+                if self.pair_connection_established()
+                    || matches!(self.pair_latch, PairLatch::Failed(_) | PairLatch::Expired)
+                {
+                    if ui
+                        .button(RichText::new("Reset pairing").small())
+                        .on_hover_text(
+                            "Clear this pairing and wait for a fresh game invite.",
+                        )
+                        .clicked()
+                    {
+                        self.reset_pairing();
+                    }
+                }
             });
+
+            {
+                use p2_middleware::pairing_app::{lan_direct_active_pub, tunnel_health_alive};
+                let transport_label = if lan_direct_active_pub() {
+                    "Direct — same LAN (auto)"
+                } else if tunnel_health_alive() {
+                    "Steam invite — internet tunnel (auto)"
+                } else if self.invite_seen || self.invite_negotiating {
+                    "Steam invite (auto)"
+                } else {
+                    "Waiting for a game invite…"
+                };
+                ui.label(
+                    RichText::new(format!("Transport: {transport_label}"))
+                        .small()
+                        .color(GRAY),
+                );
+            }
             ui.small(
-                "Exchange a 6-digit code with the other player. \
-                 Pairing fills the [tunnel] section of settings.toml and \
-                 takes effect immediately — no app restart needed.",
+                "In-game invites pair both players automatically — nothing \
+                 to type. The status circle reacts to invites on its own. \
+                 If pairing fails or you have no Steam sign-in, open \
+                 “Advanced — manual pairing” below.",
             );
 
-            // Item 5: while pairing (amber) or paired (green) the inputs are
-            // frozen — toggling mid-run would tangle the background thread.
-            // Gray idle and red failed leave them editable.
-            let locked = self.pair_busy || self.pair_lights_up == Some(true);
+            let locked = self.pair_in_flight() || self.pair_connection_established();
 
-            ui.horizontal(|ui| {
+            let expander =
+            egui::CollapsingHeader::new(RichText::new("Advanced — manual pairing").color(
+                if self.manual_expander_open { AMBER } else { Color32::from_rgb(90, 90, 90) }
+            ))
+
+            .open(Some(self.manual_expander_open))
+            .show(ui, |ui| {
                 ui.add_enabled_ui(!locked, |ui| {
-                    ui.selectable_value(&mut self.pair_role_host, true, "Host");
-                    ui.selectable_value(&mut self.pair_role_host, false, "Joiner");
-                    ui.separator();
-                    // THREE transport modes (user's six-state matrix:
-                    // Host/Joiner x LAN/Internet/Steam). Steam mode needs
-                    // a signed-in account — greyed out otherwise with the
-                    // reason stated.
-                    ui.selectable_value(&mut self.pair_transport, 0, "LAN");
-                    ui.selectable_value(&mut self.pair_transport, 1, "Internet");
-                    ui.add_enabled_ui(
-                        self.authorization.is_some(),
-                        |ui| {
-                            ui.selectable_value(&mut self.pair_transport, 2, "Via Steam");
-                        },
-                    );
-                });
-            });
-            if !self.authorization.is_some() && self.pair_transport == 2 {
-                // Safety net: selectable_value in a disabled UI can still be
-                // selected if it was already 2 when sign-out happened.
-                self.pair_transport = 1;
-            }
-            // Keep the legacy bool in sync for the existing LAN/Internet
-            // logic; Steam mode (transport == 2) is handled separately.
-            let new_internet = self.pair_transport == 1;
-            if new_internet != self.pair_internet {
-                self.pair_internet = new_internet;
-            }
 
-            match (self.pair_role_host, self.pair_transport) {
-                (true, 0) => ui.small(
-                    "Hosting on your LAN: press Pair, then tell the other player \
-                     the code shown below.",
-                ),
-                (true, 1) => ui.small(
-                    "Hosting over the Internet: this PC runs a small rendezvous \
-                     relay on the tunnel wire port (UDP 27050) while pairing. \
-                     The relay shares your forwarded port with the wire \
-                     (relay first, wire after pairing) — give the joiner the \
-                     address shown below plus the code.",
-                ),
-                (true, 2) => ui.small(
-                    "Hosting over Steam chat: your code travels as an encrypted \
-                     chat message through Valve's servers — no relay, no port \
-                     forwarding, works through any VPN. You must be Steam \
-                     friends with the joiner. Press Pair, read the code to them.",
-                ),
-                (false, 0) => ui.small(
-                    "Joining on your LAN: enter the code and the host PC's LAN IP \
-                     (shown on the host's screen), then press Pair.",
-                ),
-                (false, 1) => ui.small(
-                    "Joining over the Internet: enter the host's 6-digit code and \
-                     the host's public ip:port (from the host screen), then press Pair.",
-                ),
-                (false, 2) => ui.small(
-                    "Joining over Steam chat: enter the host's 6-digit code and \
-                     the HOST's SteamID (their Steam profile, e.g. 76561198…), \
-                     then press Pair. You must be Steam friends. Both sides \
-                     need a Steam sign-in in the middleware.",
-                ),
-                _ => ui.small(""), // exhaustive at type level; unreachable
-            };
-
-            if !self.pair_role_host {
-                ui.add_enabled_ui(!locked, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Code:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.pair_code)
-                                .desired_width(110.0)
-                                .hint_text("6 digits"),
-                        );
-                    });
-                });
-            }
-            // Joiner always needs a destination; host needs none on LAN
-            // (joiner dials the host), none on Internet (embedded relay),
-            // and none on Steam (the joiner's SteamID is adopted from the
-            // first chat frame).
-            if !self.pair_role_host {
-                ui.add_enabled_ui(!locked, |ui| {
-                    ui.horizontal(|ui| {
-                        let (label, hint) = match self.pair_transport {
-                            2 => (
-                                "Host SteamID:",
-                                "76561198…",
-                            ),
-                            1 => (
-                                "Host:",
-                                "203.0.113.10:27050",
-                            ),
-                            _ => (
-                                "Host PC LAN IP:",
-                                "192.168.1.50",
-                            ),
-                        };
-                        ui.label(label);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.pair_relay)
-                                .desired_width(200.0)
-                                .hint_text(hint),
-                        );
-                        // FETCH SPINNER (fix #4, 2026-12-04): visible for
-                        // ANY in-flight fetch — live CM, standalone CM or
-                        // WebAPI; friends_rx is the single fetch state.
-                        // Plus a repaint tick so the spinner actually
-                        // animates (egui repaints on interaction only).
-                        if self.pair_transport == 2
-                            && self.friends_rx.is_some()
-                            && self.friends.is_empty()
-                        {
-                            ui.spinner();
-                            ui.ctx()
-                                .request_repaint_after(Duration::from_millis(100));
-                        }
+                        ui.selectable_value(&mut self.pair_role_host, true, "Host");
+                        ui.selectable_value(&mut self.pair_role_host, false, "Joiner");
+                        ui.separator();
+                        ui.selectable_value(&mut self.pair_transport, 0, "LAN");
+                        ui.selectable_value(&mut self.pair_transport, 1, "Internet");
                     });
 
-                    // JOINER+STEAM BUTTON (fix #3, 2026-12-04): rendered
-                    // DIRECTLY under the SteamID field, BEFORE the friends
-                    // dropdown — a late-arriving list can never push the
-                    // button further down. Fixed position, mirroring the
-                    // other joiner states.
                     if self.pair_transport == 2 {
-                        if self.pair_busy {
-                            if ui.button("Cancel").clicked() {
-                                self.cancel_pairing();
-                            }
-                        } else if ui
-                            .add_enabled(!self.closing, egui::Button::new("Pair — join"))
-                            .clicked()
-                        {
-                            self.start_pairing();
-                        }
+                        self.pair_transport = 0;
                     }
 
-                    // FRIENDS-LIST DROPDOWN (Steam mode, joiner only):
-                    // pick the host instead of typing 17 digits. Names
-                    // and the "playing Portal 2" tag come from the
-                    // persona pushes; P2 players sort first. Falls
-                    // back gracefully — empty list = manual entry, and
-                    // the text field stays authoritative either way.
-                    // (fix #3: lives BELOW the button, not in the field
-                    // row, so the layout below the field is stable.)
-                    if self.pair_transport == 2 && !self.friends.is_empty() {
-                            let p2_players = self.friends.iter().filter(|f| f.playing_p2).count();
-                            // Filter view: "only Portal 2 players" hides the
-                            // rest — sensible when the list is long. The
-                            // selection is kept only if it survives filtering.
-                            let view: Vec<usize> = (0..self.friends.len())
-                                .filter(|&i| !self.friends_p2_only || self.friends[i].playing_p2)
-                                .collect();
-                            let view_labels: Vec<(usize, String)> = view
-                                .iter()
-                                .map(|&i| (i, self.friends[i].label()))
-                                .collect();
-                            let selected_label = self
-                                .friend_sel
-                                .and_then(|i| self.friends.get(i))
-                                .map(|f| f.label())
-                                .unwrap_or_else(|| "Pick a friend".into());
-                            let mut combo_changed = false;
-                            ui.vertical(|ui| {
-                                // STACKED ROWS (clipping fix #1, 2026-12-04):
-                                // checkbox + count shared one horizontal row
-                                // and the count text clipped at the 480 px
-                                // window width. Stacking guarantees both fit.
-                                ui.checkbox(&mut self.friends_p2_only, "Only Portal 2 players");
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} of {} friends in game",
-                                        p2_players,
-                                        self.friends.len()
-                                    ))
-                                    .small()
-                                    .color(GRAY),
-                                );
-                                egui::ComboBox::from_id_salt("host_friend")
-                                    .selected_text(selected_label)
-                                    .show_ui(ui, |ui| {
-                                        for (i, lbl) in &view_labels {
-                                            let response = ui.selectable_value(
-                                                &mut self.friend_sel,
-                                                Some(*i),
-                                                lbl.clone(),
-                                            );
-                                            if response.clicked() {
-                                                combo_changed = true;
-                                            }
-                                        }
-                                        if view_labels.is_empty() {
-                                            ui.label(
-                                                RichText::new(
-                                                    "No friends in Portal 2 right now.",
-                                                )
-                                                .small()
-                                                .color(GRAY),
-                                            );
-                                        }
-                                    });
-                            });
-                            // Selection fills the text field ONLY on a
-                            // fresh click — a later manual edit sticks and
-                            // deselects (authoritative field, not the combo).
-                            if combo_changed {
-                                if let Some(f) =
-                                    self.friend_sel.and_then(|i| self.friends.get(i))
-                                {
-                                    self.pair_relay = f.steamid_str();
-                                }
-                            } else if let Some(i) = self.friend_sel {
-                                if let Some(f) = self.friends.get(i) {
-                                    if self.pair_relay.trim() != f.steamid_str() {
-                                        self.friend_sel = None; // manual edit wins
-                                    }
-                                }
-                            }
+                    self.pair_internet = self.pair_transport == 1;
+
+                    match (self.pair_role_host, self.pair_internet) {
+                        (true, true) => ui.small(
+                            "Hosting over the Internet: this PC runs a small rendezvous \
+                             relay while pairing. Give the joiner the address and code \
+                             shown below.",
+                        ),
+                        (false, true) => ui.small(
+                            "Joining over the Internet: enter the host's 6-digit code and \
+                             the host's public ip:port (from the host screen), then press Pair.",
+                        ),
+                        (true, false) => ui.small(
+                            "Hosting on your LAN: press Pair, then tell the other player \
+                             the code shown below.",
+                        ),
+                        (false, false) => ui.small(
+                            "Joining on your LAN: enter the code and the host PC's LAN IP \
+                             (shown on the host's screen), then press Pair.",
+                        ),
+                    };
+
+                    let joiner_inputs = !self.pair_role_host;
+                    if joiner_inputs {
+                        ui.horizontal(|ui| {
+                            ui.label("Code:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.pair_code)
+                                    .desired_width(110.0)
+                                    .hint_text("6 digits"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            let (label, hint) = if self.pair_internet {
+                                ("Host:", "203.0.113.10:27050")
+                            } else {
+                                ("Host PC LAN IP:", "192.168.1.50")
+                            };
+                            ui.label(label);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.pair_relay)
+                                    .desired_width(200.0)
+                                    .hint_text(hint),
+                            );
+                        });
                     }
+
                 });
-            }
 
-            // Shared button row for every state EXCEPT joiner+Steam (its
-            // button was rendered right under the SteamID field above).
-            let steam_joiner_inline = !self.pair_role_host && self.pair_transport == 2;
-            if !steam_joiner_inline {
                 ui.horizontal(|ui| {
-                    if self.pair_busy {
+                    if self.pair_in_flight() {
                         if ui.button("Cancel").clicked() {
-                            self.cancel_pairing();
+                            if self.pair_busy {
+                                self.cancel_pairing();
+                            } else {
+
+                                p2_middleware::pairing_app::cancel_invite_pairing();
+                            }
                         }
                     } else if ui
                         .add_enabled(
                             !self.closing,
                             egui::Button::new(
-                                if self.pair_role_host { "Pair — host" } else { "Pair — join" },
+                                if self.pair_role_host {
+                                    "Pair — host"
+                                } else {
+                                    "Pair — join"
+                                },
                             ),
                         )
                         .clicked()
@@ -2242,33 +2294,31 @@ impl eframe::App for App {
                         self.start_pairing();
                     }
                 });
+            });
+
+            if expander.header_response.clicked() {
+                self.manual_expander_open = !self.manual_expander_open;
             }
 
-            // Item 1: dedicated subtitle between button and code; item 8:
-            // code + host address side by side — the two facts the host
-            // must hand to the joiner, grouped visually.
-            if self.pair_role_host {
+            if self.pair_connection_established() && self.manual_expander_open {
+                self.manual_expander_open = false;
+            }
+
+            if self.pair_role_host && self.manual_expander_open {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    // Uniform traffic-light coloring (item 10): active work
-                    // AMBER, success GREEN, idle GRAY — same semantics as the
-                    // status circle, the code, and the address below.
+
                     let state_color = if self.pair_busy {
                         AMBER
-                    } else if self.pair_lights_up == Some(true) {
+                    } else if self.pair_connection_established() {
                         GREEN
                     } else {
                         GRAY
                     };
-                    // Symmetric cells (item 3): each big value sits in its
-                    // own labelled vertical block, so both baselines line up.
+
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Pairing code").small().color(GRAY));
-                        // FIXED GEOMETRY (item 3 rev 2): reserve the exact rect
-                        // the widest possible content ("------" at 34 pt) will
-                        // occupy, and render whatever we have inside it. The
-                        // cell — and therefore the whole row — never resizes
-                        // when the real code appears.
+
                         let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(120.0, 44.0),
                             egui::Sense::hover(),
@@ -2298,10 +2348,7 @@ impl eframe::App for App {
                                 );
                             }
                         }
-                        // COPY BUTTON: the big painted code is pixel art, not a
-                        // text widget — it can never be mouse-selected. Give it
-                        // the selection affordance users expect via the OS
-                        // clipboard, shown only when a code actually exists.
+
                         if let Some(code) = &text {
                             if ui.small_button("Copy code").clicked() {
                                 ui.ctx().copy_text(code.clone());
@@ -2309,13 +2356,7 @@ impl eframe::App for App {
                             }
                         }
                     });
-                    // Host+Internet: the joiner address belongs right next to
-                    // the code. Host+LAN: show this PC's LAN IP instead.
-                    // Host+Steam: NOTHING — chat needs no address handed
-                    // to the joiner (field-requested 2026-12-04; the joiner
-                    // picks the host from the friends dropdown instead).
-                    // Gate on the toggle (not just presence of a cached hint)
-                    // so a remembered public IP never leaks into LAN mode.
+
                     if self.pair_internet {
                         if let Some(hint) = &self.relay_hint {
                             ui.separator();
@@ -2347,7 +2388,6 @@ impl eframe::App for App {
                 ui.add_space(2.0);
             }
 
-
             if !self.pair_log.is_empty() {
                 egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
                     for line in &self.pair_log {
@@ -2356,17 +2396,14 @@ impl eframe::App for App {
                 });
             }
             if let Some(summary) = &self.pair_summary {
-                // The key tag is deliberately not shown: it is a hash of the
-                // session key — correlatable in screenshots/logs and useless
-                // unless compared aloud, which nobody asked for. Only the
-                // non-secret connection facts belong on screen.
+
                 ui.small(format!(
                     "Alias {} · peer {}",
                     summary.tunnel_alias, summary.wire_peer
                 ));
             }
-            }); // ScrollArea (pairing / central column)
-        }); // CentralPanel (right column)
+            });
+        });
     }
 }
 
@@ -2386,12 +2423,12 @@ impl Drop for App {
 include!("qr_image.rs");
 
 fn main() -> eframe::Result {
-    // ---- Pairing subcommands: dispatch once and exit before the GUI. ----
+
     let args_vec: Vec<String> = std::env::args().collect();
     if args_vec.len() > 1 {
         match args_vec[1].as_str() {
             "relay" => {
-                // Standalone rendezvous server: `p2-middleware relay [port]`.
+
                 let port = args_vec
                     .get(2)
                     .and_then(|p| p.parse::<u16>().ok())
@@ -2408,7 +2445,6 @@ fn main() -> eframe::Result {
         }
     }
 
-    // ---- Original flag parsing, unchanged ----
     let mut smoke = false;
     let mut headless = false;
     let mut ps3: Option<String> = None;
@@ -2424,13 +2460,15 @@ fn main() -> eframe::Result {
         }
     }
 
+    let title = format!(
+        "P2 middleware — {}",
+        p2_bridge_core::build_identity_string()
+    );
     eframe::run_native(
-        "P2 middleware",
+        title.as_str(),
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                // TWO-COLUMN (2026-12-04): left panel = network/Steam column
-                // (430 px), central = pairing column (~460 px) — sized so
-                // neither column clips, with margin for window chrome.
+
                 .with_inner_size([920.0, 800.0])
                 .with_min_inner_size([760.0, 560.0])
                 .with_visible(!headless),

@@ -3,13 +3,14 @@ pub mod bridge;
 pub mod config;
 pub mod network;
 pub mod request;
-pub mod session; // no longer Windows-gated
+pub mod session;
+pub mod slot;
+pub mod tunnel_claim;
 pub mod tunnel_setup;
 
 pub mod control;
 mod control_common;
 
-// Platform-neutral: SPAKE2 pairing orchestration works on Linux AND Windows.
 pub mod pairing_app;
 
 #[cfg(windows)]

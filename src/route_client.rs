@@ -1,4 +1,3 @@
-//! Unprivileged GUI controller for a separately elevated, narrowly scoped helper.
 use crate::{
     config::Settings,
     control::{self, Command, Lines},
@@ -71,7 +70,7 @@ impl RouteClient {
                     let mut pipe=control::server(&name)?;
                     if stopped.load(Ordering::Acquire) { return Err(io::Error::other("cleanup_cancelled")); }
                     let _=tx.send("Approve Windows permission for the network helper.");
-                    // ShellExecute may wait for UAC; this is a background worker, never the UI thread.
+
                     let process=elevation::launch(&path,&name,parent)?;
                     tokio::time::timeout(Duration::from_secs(30),pipe.connect()).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut,"helper_connect_timeout"))??;
                     control::verify_client(&pipe,process.id())?;
@@ -80,7 +79,7 @@ impl RouteClient {
                     let mut stop_sent=None;
                     loop {
                         if stopped.load(Ordering::Acquire) && stop_sent.is_none() {
-                            // Keep reading recovery events after requesting stop.
+
                             control::send(&mut pipe,&serde_json::json!({"command":"Stop"})).await?;
                             stop_sent=Some(Instant::now());
                         }
@@ -108,7 +107,7 @@ impl RouteClient {
                                 }
                             }
                             Ok(Ok(None)) | Ok(Err(_)) => {
-                                // Pipe closure can precede process exit by a few scheduler ticks.
+
                                 for _ in 0..30 {
                                     if let Some(success)=process.finished()? {return Ok(success);}
                                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -154,14 +153,14 @@ impl RouteClient {
 }
 impl Drop for RouteClient {
     fn drop(&mut self) {
-        // Worker requests cleanup. GUI process exit closes the pipe even if this thread is gone.
+
         self.stop.store(true, Ordering::Release);
     }
 }
 fn friendly(line: &str) -> Option<&'static str> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     Some(match value["event"].as_str()? {
-        "session_clean" => "Network cleanup complete. Ready for a PS3 address.",
+        "session_clean" => "Network cleanup complete. No network changes are active.",
         "route_ready" => "Windows gateway is active. Set the PS3 gateway to this PC.",
         "restoring" => "Restoring the previous Windows network settings...",
         "restored" => "Previous Windows network settings restored.",

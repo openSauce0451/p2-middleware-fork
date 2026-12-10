@@ -1,18 +1,3 @@
-//! Linux native gateway.
-//!
-//! Deviations from the Windows implementation, and why:
-//!
-//! * `SkipAsSource` has no Linux equivalent, so the legacy CM addresses are placed on
-//!   a dedicated dummy interface. They stay locally deliverable without becoming
-//!   source-address candidates on the uplink.
-//! * nftables cannot match an executable path, so the Windows rule's `-Program`
-//!   clause has no direct analogue; matching is by interface, source and port.
-//! * Lifetimes use `valid_lft`/`preferred_lft`, refreshed on the same 60s tick.
-//! * Exclusion between helper instances uses an OS-backed flock
-//!   (`JournalStore::lock`), not the Windows `share_mode(0)` trick; flock is
-//!   released by the kernel when the holder dies, so a crashed helper can
-//!   never strand the lock (the fatal flaw of an existence-check lockfile).
-
 use crate::{
     journal_linux::{atomic_replace, JournalLock, JournalStore},
     request::Request,
@@ -41,11 +26,14 @@ struct Record {
     peer: Ipv4Addr,
     previous_forwarding: bool,
     forwarding_intent: bool,
+
+    #[serde(default)]
+    adopted: bool,
 }
 
 impl Record {
     fn validate(&self) -> io::Result<()> {
-        if self.schema != 1
+        if !matches!(self.schema, 1 | 2)
             || self.index == 0
             || !self.local.is_private()
             || !self.peer.is_private()
@@ -137,20 +125,15 @@ fn set_forwarding(iface: &str, on: bool) -> io::Result<()> {
 
 pub struct NativeHost {
     store: JournalStore,
-    // Held for the struct's entire lifetime: acquired at session start,
-    // released on drop at session end. While this guard lives, no other
-    // helper instance can acquire it — the recovery-vs-live-session race
-    // is closed at the only place both sides touch the journal.
-    #[allow(dead_code)] // see comment: the field is never read, only held
+
+    #[allow(dead_code)]
     guard: JournalLock,
     renewed: Option<Instant>,
     failed: bool,
 }
 
 impl NativeHost {
-    /// Fallible now: acquiring the journal lock can fail, and that failure
-    /// is information the caller must surface (second live instance, or an
-    /// I/O error). The caller maps this to the `store_unavailable` event.
+
     pub fn new(store: JournalStore) -> io::Result<Self> {
         let guard = store
             .lock()
@@ -166,13 +149,7 @@ impl NativeHost {
     fn read(&self) -> io::Result<Option<Record>> {
         let base = self.store.native_path();
         let pending = base.with_extension("next");
-        // Torn-write recovery (mirrors the Windows fix): a zero-length
-        // pending file encodes no mutation intent — every network side
-        // effect in this file happens only AFTER write() durably landed in
-        // the base — so discarding it loses nothing, while keeping it
-        // wedges both read (JSON parse of nothing) and write (create_new
-        // refuses the occupied path). A NON-empty pending still wins: it
-        // may hold intent the base lacks.
+
         let path = match fs::symlink_metadata(&pending) {
             Ok(m) if m.is_file() && m.len() == 0 => {
                 fs::remove_file(&pending)?;
@@ -199,11 +176,7 @@ impl NativeHost {
         r.validate()?;
         let path = self.store.native_path();
         let next = path.with_extension("next");
-        // Same discipline as the Windows side: write to the pending file,
-        // flush to disk, then rename over the base. fs::write() alone gave
-        // no durability barrier and truncated an existing pending in
-        // place; a crash between truncate and flush produced the zero-byte
-        // file the read() guard above now recovers from.
+
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -228,6 +201,14 @@ impl NativeHost {
     }
 
     fn restore(&mut self) -> io::Result<()> {
+
+        if !crate::tunnel_claim::machine_claimed_by_any_process() {
+            crate::tunnel_setup::remove_journalled();
+            crate::tunnel_setup::remove_journalled_tproxy();
+
+            crate::tunnel_setup::remove_ufs_redirect();
+
+        }
         self.renewed = None;
         self.failed = false;
         let Some(r) = self.read()? else {
@@ -237,13 +218,17 @@ impl NativeHost {
         if r.forwarding_intent {
             failed |= set_forwarding(&r.iface, r.previous_forwarding).is_err();
         }
-        for addr in LEGACY_CM {
-            match has_address(&r.iface, addr) {
-                Ok(true) => failed |= del_address(&r.iface, addr).is_err(),
-                Ok(false) => {}
-                Err(_) => failed = true,
+        if !r.adopted {
+
+            for addr in LEGACY_CM {
+                match has_address(&r.iface, addr) {
+                    Ok(true) => failed |= del_address(&r.iface, addr).is_err(),
+                    Ok(false) => {}
+                    Err(_) => failed = true,
+                }
             }
         }
+
         if failed {
             return Err(io::Error::other("native_cleanup_incomplete"));
         }
@@ -257,19 +242,34 @@ impl NativeHost {
         }
         let plan = request.settings.validate().map_err(io::Error::other)?;
         let iface = interface_name(request.interface)?;
-        for addr in LEGACY_CM {
-            if address_present_anywhere(addr)? {
-                return Err(io::Error::other("native_address_conflict"));
+
+        let complete_set_present = {
+            let out = Command::new("ip").args(["-o", "addr", "show"]).output()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            LEGACY_CM
+                .iter()
+                .all(|a| text.split_whitespace().any(|f| f == format!("{a}/32")))
+        };
+        let adopted = if complete_set_present {
+
+            true
+        } else {
+            for addr in LEGACY_CM {
+                if address_present_anywhere(addr)? {
+                    return Err(io::Error::other("native_address_conflict"));
+                }
             }
-        }
+            false
+        };
         let mut r = Record {
-            schema: 1,
+            schema: 2,
             index: request.interface,
             iface,
             local: plan.pc,
             peer: plan.ps3,
             previous_forwarding: forwarding(&interface_name(request.interface)?)?,
             forwarding_intent: false,
+            adopted,
         };
         self.write(&r)?;
         if let Err(e) = self.configure(&mut r) {
@@ -281,31 +281,31 @@ impl NativeHost {
     }
 
     fn configure(&self, r: &mut Record) -> io::Result<()> {
-        for addr in LEGACY_CM {
-            add_address(&r.iface, addr)?;
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if LEGACY_CM
-                .iter()
-                .all(|a| has_address(&r.iface, *a).unwrap_or(false))
-            {
-                break;
+
+        if !r.adopted {
+            for addr in LEGACY_CM {
+                add_address(&r.iface, addr)?;
             }
-            if Instant::now() >= deadline {
-                return Err(io::Error::other("address_timeout"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if LEGACY_CM
+                    .iter()
+                    .all(|a| has_address(&r.iface, *a).unwrap_or(false))
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("address_timeout"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
         if !r.previous_forwarding {
             r.forwarding_intent = true;
             self.write(r)?;
             set_forwarding(&r.iface, true)?;
         }
-        // NOTE: no firewall rule. Traffic to the CM /32s is delivered locally, so none
-        // is needed while the INPUT policy is ACCEPT. Under a restrictive policy, add:
-        //   nft add rule inet filter input iifname "<iface>" ip saddr <ps3> \
-        //       ip daddr { <cm addresses> } tcp dport 27017 accept
+
         Ok(())
     }
 
@@ -315,6 +315,13 @@ impl NativeHost {
             .ok_or_else(|| io::Error::other("native_record_missing"))?;
         let lifetime = LIFETIME.to_string();
         for addr in LEGACY_CM {
+            if r.adopted {
+
+                if !address_present_anywhere(addr)? {
+                    add_address(&r.iface, addr)?;
+                }
+                continue;
+            }
             if !has_address(&r.iface, addr)? {
                 return Err(io::Error::other("address_missing"));
             }

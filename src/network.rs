@@ -15,7 +15,7 @@ pub struct Adapter {
     pub prefix: u8,
     pub gateway: String,
 }
-/// Fixed read-only query; no user input is interpolated into PowerShell.
+
 pub fn adapters() -> io::Result<Vec<Adapter>> {
     let script = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); $rows=@(Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' -and $_.IPv4DefaultGateway } | ForEach-Object { $c=$_; foreach($a in $c.IPv4Address) { [pscustomobject]@{index=$c.InterfaceIndex;name=$c.InterfaceAlias;address=$a.IPAddress;prefix=$a.PrefixLength;gateway=([string]$c.IPv4DefaultGateway[0].NextHop)} } }); ConvertTo-Json -InputObject $rows -Compress"#;
     let mut command = Command::new(system_powershell()?);
@@ -63,7 +63,6 @@ pub fn hidden(command: &mut Command) {
     let _ = command;
 }
 
-/// Resolve the OS executable without trusting PATH, the package folder or environment overrides.
 pub fn system_powershell() -> io::Result<std::path::PathBuf> {
     #[cfg(windows)]
     {
@@ -92,7 +91,6 @@ pub fn system_powershell() -> io::Result<std::path::PathBuf> {
     }
 }
 
-/// Select only a unique LAN containing the console; never guess among VPNs/adapters.
 pub fn for_console<'a>(adapters: &'a [Adapter], ps3: &str) -> Result<&'a Adapter, &'static str> {
     let candidates: Vec<_> = adapters
         .iter()
@@ -104,7 +102,7 @@ pub fn for_console<'a>(adapters: &'a [Adapter], ps3: &str) -> Result<&'a Adapter
                     router_ip: a.gateway.clone(),
                     prefix_len: a.prefix,
                     crossplay: true,
-                    sync_engine: false, // unused by validate(); satisfies the field set
+                    sync_engine: false,
                     tunnel: None,
                 }
                 .validate()

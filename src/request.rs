@@ -1,5 +1,3 @@
-//! Shared helper-input contract.
-
 use crate::config::Settings;
 use serde::{Deserialize, Serialize};
 use std::io;

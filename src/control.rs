@@ -1,6 +1,3 @@
-// src/control.rs
-//! Control protocol: shared types plus platform transport.
-
 pub use crate::control_common::*;
 
 #[cfg(windows)]

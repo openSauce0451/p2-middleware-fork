@@ -1,5 +1,3 @@
-//! Linux elevation: run directly when privileged, otherwise via pkexec.
-
 use std::io;
 use std::process::{Child, Command, Stdio};
 
@@ -20,14 +18,21 @@ fn run(binary: &str, socket: &str, parent: u32, launcher: Option<&str>) -> io::R
         }
         None => Command::new(binary),
     };
-    cmd.args(["--pipe", socket, "--parent", &parent.to_string()])
-        .stdin(Stdio::null())
+    cmd.args(["--pipe", socket, "--parent", &parent.to_string()]);
+
+    if let Some(dir) = std::env::var_os("P2_ROUTE_JOURNAL") {
+        if !dir.is_empty() {
+            if let Some(dir) = dir.to_str() {
+                cmd.args(["--journal", dir]);
+            }
+        }
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
 }
 
-/// Root, or holding CAP_NET_ADMIN (bit 12 of the effective set).
 pub fn elevated() -> bool {
     (unsafe { libc::geteuid() } == 0) || has_cap_net_admin()
 }

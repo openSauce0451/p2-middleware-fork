@@ -1,5 +1,5 @@
 use crate::{config::Settings, network::hidden};
-use base64::{engine::general_purpose::STANDARD, Engine};
+
 use p2_bridge_core::gateway::Authorization;
 use std::{
     io::{self, BufRead, Write},
@@ -29,71 +29,58 @@ impl Bridge {
             return Err(io::Error::other("upstream_overlaps_native_addresses"));
         }
 
-        // ---------------------------------------------------------------------------
-        // Tunnel integration.
-        //
-        // `settings.tunnel` is Option<TunnelSettings>. Three cases:
-        //   * None               -> no tunnel flags; serve() runs exactly as before.
-        //   * Some(valid)        -> the five --tunnel-* flags are appended below.
-        //   * Some(invalid)      -> hard error. A misconfigured tunnel that silently
-        //                           disables itself would let the session proceed and
-        //                           die at the gameplay transition - the exact crash
-        //                           this whole feature exists to fix. Fail loudly
-        //                           at start instead.
-        //
-        // The key is passed as the base64 STRING (stored in settings), not decoded
-        // here: decoding is serve()'s job, where bridge-core already depends on
-        // base64. This keeps the app crate free of the dependency. tunnel_plan()
-        // has already verified the string decodes to 32 bytes, so serve() will
-        // accept it.
-        //
-        // SECURITY TRADEOFF (flagged, deliberate): the key rides argv, which is
-        // visible in process listings on this machine. The authorization token
-        // deliberately uses the private stdin pipe instead. Mitigations: the key
-        // is a rotatable session PSK scoped to gameplay traffic, not an account
-        // credential, and both endpoints are the players' own PCs. Migrating it
-        // into the stdin payload would require widening bridge-core's
-        // Authorization struct - worth doing before any release, acceptable for
-        // live-testing now.
-        // ---------------------------------------------------------------------------
         let tunnel_args: Vec<String> = match &settings.tunnel {
             None => vec![],
+            Some(_) if !crate::tunnel_claim::claimed() => {
+
+                eprintln!(
+                    "[bridge] [tunnel] present but UNCLAIMED on this machine — \
+                     running this session in direct/LAN mode (no tunnel flags)."
+                );
+                vec![]
+            }
             Some(_) => {
-                let tunnel = settings
-                    .tunnel_plan()
-                    .map_err(|_| io::Error::other("tunnel_settings_invalid"))?;
-                // Re-validate against the LAN plan we already computed: the
-                // remote PS3 must not collide with our own network devices.
-                if tunnel.remote_ps3 == plan.ps3 || tunnel.remote_ps3 == plan.pc {
-                    return Err(io::Error::other("tunnel_remote_overlaps_local"));
+
+                match settings.tunnel_plan() {
+                    Err(_) => {
+                        eprintln!(
+                            "[bridge] [tunnel] present but INVALID on this machine — \
+                             running this session in direct/LAN mode (no tunnel flags). \
+                             Pair again (internet grade) to replace the stale tunnel section."
+                        );
+                        vec![]
+                    }
+                    Ok(tunnel) => {
+
+                        if tunnel.remote_ps3 == plan.ps3 || tunnel.remote_ps3 == plan.pc {
+                            return Err(io::Error::other("tunnel_remote_overlaps_local"));
+                        }
+
+                        let mut args = vec![
+                            "--tunnel-ps3".to_string(),
+                            tunnel.remote_ps3.to_string(),
+                            "--tunnel-port".to_string(),
+                            tunnel.remote_port.to_string(),
+                            "--tunnel-wire".to_string(),
+                            tunnel.wire_port.to_string(),
+                            "--tunnel-peer".to_string(),
+                            tunnel.wire_peer.to_string(),
+                        ];
+
+                        if let Some((first, last)) = tunnel.port_band {
+                            args.push("--tunnel-band".to_string());
+                            args.push(format!("{first}-{last}"));
+                        }
+                        if let Some(port) = tunnel.advertised_port {
+                            args.push("--tunnel-advertised-port".to_string());
+                            args.push(port.to_string());
+                        }
+                        args
+                    }
                 }
-                let mut args = vec![
-                    "--tunnel-ps3".to_string(),
-                    tunnel.remote_ps3.to_string(),
-                    "--tunnel-port".to_string(),
-                    tunnel.remote_port.to_string(),
-                    "--tunnel-wire".to_string(),
-                    tunnel.wire_port.to_string(),
-                    "--tunnel-peer".to_string(),
-                    tunnel.wire_peer.to_string(),
-                    "--tunnel-key".to_string(),
-                    STANDARD.encode(tunnel.key),
-                ];
-                // Optional port band (Rev 3 tunnel). Absent = legacy single-port
-                // behaviour; never part of the all-or-nothing flag set.
-                if let Some((first, last)) = tunnel.port_band {
-                    args.push("--tunnel-band".to_string());
-                    args.push(format!("{first}-{last}"));
-                }
-                if let Some(port) = tunnel.advertised_port {
-                    args.push("--tunnel-advertised-port".to_string());
-                    args.push(port.to_string());
-                }
-                args
             }
         };
 
-        // Platform-aware executable name
         #[cfg(windows)]
         let bridge_name = "p2-bridge.exe";
         #[cfg(not(windows))]
@@ -101,11 +88,18 @@ impl Bridge {
 
         let executable = std::env::current_exe()?.with_file_name(bridge_name);
 
+        let bridge_port: u16 = 27017 + u16::from(crate::slot::current());
+
+        eprintln!(
+            "[bridge] {{\"data\":{{\"sync_engine\":{}\"}},\"event\":\"gui_sync_engine_flag\"}}",
+            if settings.sync_engine { "true" } else { "false" }
+        );
+
         let mut command = Command::new(executable);
         command.args([
             "serve",
             "--bind",
-            "0.0.0.0:27017",
+            &format!("0.0.0.0:{bridge_port}"),
             "--native-cm",
             "true",
             "--peer",
@@ -128,8 +122,7 @@ impl Bridge {
             } else {
                 "preserve"
             },
-            // Steam Cloud Sync engine: user-controlled via the GUI checkbox
-            // (Steam section), persisted in settings.toml. Default off.
+
             "--sync-engine",
             if settings.sync_engine {
                 "true"
@@ -154,7 +147,16 @@ impl Bridge {
             let _ = child.wait();
             return Err(e);
         }
-        let payload = Zeroizing::new(serde_json::to_vec(auth)?);
+
+        let mut auth_dup = auth.duplicate_hardened();
+        if !tunnel_args.is_empty() {
+            if let Some(tunnel) = settings.tunnel.as_ref() {
+
+                auth_dup.tunnel_key = Some(tunnel.key.clone());
+            }
+        }
+        let payload = Zeroizing::new(serde_json::to_vec(&auth_dup)?);
+        drop(auth_dup);
         let sent = (|| -> io::Result<()> {
             let mut input = child
                 .stdin
@@ -175,8 +177,77 @@ impl Bridge {
         thread::spawn(move || {
             let debug = std::env::var_os("P2_DEBUG_BRIDGE").is_some();
             for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
+
+                let line = line.trim_start_matches("[pairing] ");
                 if debug {
                     eprintln!("[bridge-raw] {line}");
+                }
+
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    match v.get("event").and_then(|e| e.as_str()) {
+
+                        Some("lan_direct_mode") => {
+                            crate::pairing_app::set_lan_direct(true);
+                        }
+
+                        Some("uds_p2p_session_tap") => {
+                            crate::pairing_app::set_consoles_connected(true);
+                        }
+
+                        Some("build_identity") => {
+                            let child_rev =
+                                v["data"]["revision"].as_str().unwrap_or("");
+                            let child_profile =
+                                v["data"]["profile"].as_str().unwrap_or("");
+                            let own_rev = p2_bridge_core::BUILD_REVISION;
+                            let own_profile =
+                                if cfg!(debug_assertions) { "debug" } else { "release" };
+                            if child_rev != own_rev
+                                || (child_profile != own_profile
+                                    && !child_profile.is_empty())
+                            {
+                                eprintln!(
+                                    "[bridge] STALE-BINARY WARNING: this GUI \
+                                     is {own_rev}/{own_profile} but the spawned \
+                                     bridge is {child_rev}/{child_profile} — \
+                                     close all windows and rebuild before \
+                                     trusting field logs."
+                                );
+                            }
+                        }
+                        Some("invite_pairing_trigger") => {
+                            let is_host = v["data"]["role"] == "host";
+                            let lobby = v["data"]["lobby"].as_u64().unwrap_or(0);
+                            let peer = v["data"]["peer_steamid"].as_u64().unwrap_or(0);
+                            p2_bridge_core::invite_pairing::mirror_pending(
+                                is_host, lobby, peer,
+                            );
+                        }
+
+                        Some("lobby_offer_observed") => {
+                            let lan_ip = v["data"]["candidates"]
+                                .as_array()
+                                .and_then(|arr| {
+                                    arr.iter().find_map(|c| {
+                                        (c["category"] == "peer_lan")
+                                            .then(|| {
+                                                c["ip"].as_str().and_then(
+                                                    |s| s.parse::<std::net::Ipv4Addr>().ok(),
+                                                )
+                                            })
+                                            .flatten()
+                                    })
+                                });
+                            crate::pairing_app::note_peer_lan_candidate(lan_ip);
+                        }
+                        Some("invite_pairing_cancelled") => {
+                            let lobby = v["data"]["lobby"].as_u64().unwrap_or(0);
+                            p2_bridge_core::invite_pairing::mirror_teardown(lobby);
+
+                            crate::pairing_app::cancel_invite_pairing();
+                        }
+                        _ => {}
+                    }
                 }
                 if serde_json::from_str::<serde_json::Value>(&line)
                     .ok()
@@ -216,20 +287,16 @@ impl Drop for Bridge {
     }
 }
 
-// Small helper so stop() reads like the original despite the linter preferring
-// let _ = self.child.wait() with the field directly.
 #[allow(dead_code)]
 fn child_wait(child: &mut Child) -> std::process::ExitStatus {
     child.wait().unwrap_or_else(|_| {
-        // A wait failure after kill is uninformative; fabricate a benign status.
+
         std::process::ExitStatus::default()
     })
 }
 
-// Platform-aware error messages
 pub fn launch_error_message(error: &io::Error) -> &'static str {
-    // Tunnel configuration errors have distinct, actionable meanings and no
-    // OS error code; surface them by the app-level string we set.
+
     match error.raw_os_error() {
         None if error.to_string() == "tunnel_settings_invalid" => {
             return "The gameplay tunnel settings are incomplete or invalid. Review the remote PS3 address, port, peer endpoint and key.";
@@ -273,14 +340,28 @@ fn friendly_event(line: &str) -> Option<&'static str> {
         } else {
             "Steam declined the game login."
         }),
-        "session_end" => Some("The console connection ended."),
+        "session_end" => {
+            crate::pairing_app::set_tunnel_live(false);
+
+            crate::pairing_app::set_lan_direct(false);
+            crate::pairing_app::set_consoles_connected(false);
+            crate::pairing_app::note_peer_lan_candidate(None);
+            Some("The console connection ended.")
+        }
         "fatal" => Some("The bridge could not continue. Check the selected address and port."),
-        "stopped" => Some("The bridge session finished."),
-        // Tunnel lifecycle surfacing. Deliberately kept minimal: the
-        // per-datagram events (tunnel_in/tunnel_out, wire rejects) stay in the
-        // P2_DEBUG_BRIDGE raw dump only, matching how the UDP relay's
-        // per-flow events are treated.
-        "tunnel_started" => Some("The gameplay tunnel is connected."),
+        "stopped" => {
+            crate::pairing_app::set_tunnel_live(false);
+            crate::pairing_app::set_lan_direct(false);
+            crate::pairing_app::set_consoles_connected(false);
+            crate::pairing_app::note_peer_lan_candidate(None);
+            Some("The bridge session finished.")
+        }
+
+        "tunnel_started" => {
+
+            crate::pairing_app::set_tunnel_live(true);
+            Some("The gameplay tunnel is connected.")
+        },
         "tunnel_alias_absent" => {
             Some("The tunnel could not bind the remote PS3 address. Create the alias, then retry.")
         }

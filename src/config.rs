@@ -1,27 +1,3 @@
-// config.rs — app crate (p2-middleware): settings load/validate/save.
-//
-// REV 2 — adds `port_band` to TunnelSettings (Rev 3 tunnel: band alias
-// listener). This file uses `deny_unknown_fields`, so the moment a
-// settings.toml contains `port_band = {...}` without this revision, load()
-// fails with "Saved settings are invalid" — both sides need the rebuilt app
-// before the new TOML key is written.
-//
-// WHAT CHANGED (everything else byte-equivalent in behaviour):
-//   * `PortBand { first, last }` struct — inline-table TOML:
-//       port_band = { first = 61700, last = 61800 }
-//     (Option<(u16,u16)> round-trips badly through toml; a named struct
-//     serializes predictably and reads better in the file.)
-//   * TunnelSettings.port_band: Option<PortBand>, default None (= legacy
-//     single-socket behaviour on remote_port only).
-//   * tunnel_plan() validates the band when present: nonzero endpoints,
-//     ordered, span <= 512 (matches MAX_BAND_SOCKETS in ps3_tunnel.rs),
-//     each port within 1..=65535.
-//   * TunnelPlan gains port_band: Option<(u16, u16)> for serve().
-//
-// STILL UNCHANGED (deliberately): validate() and the same-subnet /
-// public-peer / 32-byte-key checks; wire_port clamping; the 8 KiB size
-// cap on the settings file; the base64 recommendation in the trailer note.
-
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{io, net::Ipv4Addr, path::PathBuf};
@@ -34,9 +10,8 @@ pub struct Settings {
     pub router_ip: String,
     pub prefix_len: u8,
     pub crossplay: bool,
-    /// Steam Cloud Sync engine master switch (the --sync-engine flag of the
-    /// bridge). Default OFF: the era console keeps its saves purely local
-    /// unless the user explicitly opts in. Only changeable while signed out.
+
+    #[serde(skip_serializing)]
     pub sync_engine: bool,
     pub tunnel: Option<TunnelSettings>,
 }
@@ -54,52 +29,39 @@ impl Default for Settings {
     }
 }
 
-/// Inclusive band of extra alias ports to bind on the remote console's
-/// address, written as a TOML inline table:
-///
-///     port_band = { first = 61700, last = 61800 }
-///
-/// Rationale (live capture): the peer console advertises a SWEEP of
-/// candidate ports (observed 61795 -> 61751 in ~40 s), and the local
-/// console walks them until one answers. Binding the whole band means
-/// the first probed candidate finds a live socket instead of a kernel
-/// ICMP port-unreachable. Omit the field (or leave it out entirely) for
-/// legacy single-port behaviour.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortBand {
-    /// First port of the band, inclusive. Must be 1..=65535.
+
     pub first: u16,
-    /// Last port of the band, inclusive. Must be >= first.
+
     pub last: u16,
 }
 
-/// Site-to-site tunnel to the other player's middleware. None = disabled.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TunnelSettings {
-    /// The PEER console's private IPv4 — the address OUR console dials.
+
     pub remote_ps3: String,
-    /// The peer console's advertised game port (54740 in the capture).
+
     pub remote_port: u16,
-    /// This side's tunnel wire port (default 27050).
+
     pub wire_port: u16,
-    /// The other middleware PC's public endpoint, "ip:port".
+
     pub wire_peer: String,
-    /// 32-byte PSK, base64 (from the pairing flow between the two players).
+
     pub key: String,
-    /// Optional band of extra alias ports (see PortBand). None = single port.
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port_band: Option<PortBand>,
     #[serde(default)]
     pub catch_all_port: Option<u16>,
-    /// Rev 7: public UDP port the peer should dial — the VPN provider's
-    /// assigned forwarded port. None = wire_port is already public.
+
     #[serde(default)]
     pub advertised_port: Option<u16>,
-    /// Pin for Binding-Response advertisement (Fix 2c). None = auto-detect.
+
     #[serde(default)]
-    pub stun_advertise: Option<String>, // parse lazily to SocketAddr on load
+    pub stun_advertise: Option<String>,
 }
 impl Default for TunnelSettings {
     fn default() -> Self {
@@ -120,7 +82,7 @@ impl Default for TunnelSettings {
 pub struct StunSettings {
     pub enabled: bool,
     pub probe_ports: Vec<u16>,
-    /// Answer TURN Allocate requests with a relay allocation (Fix 1).
+
     pub relay_allocations: bool,
 }
 
@@ -129,24 +91,21 @@ pub struct NetworkPlan {
     pub pc: Ipv4Addr,
     pub router: Ipv4Addr,
 }
-/// Validated counterpart of TunnelSettings, consumed by Bridge::start (CLI
-/// flags -> serve -> Ps3Tunnel) and by the helper (alias creation).
+
 pub struct TunnelPlan {
     pub remote_ps3: Ipv4Addr,
     pub remote_port: u16,
     pub wire_port: u16,
     pub wire_peer: std::net::SocketAddr,
     pub key: [u8; 32],
-    /// Validated inclusive band, or None for legacy single-port behaviour.
+
     pub port_band: Option<(u16, u16)>,
     pub catch_all_port: Option<u16>,
     pub advertised_port: Option<u16>,
 }
 impl Settings {
     pub fn validate(&self) -> Result<NetworkPlan, &'static str> {
-        // UNCHANGED — do not touch this function. The tunnel fields are
-        // validated separately so a half-filled tunnel config never blocks
-        // saving the basic LAN settings.
+
         let parse = |s: &str| {
             s.trim()
                 .parse::<Ipv4Addr>()
@@ -176,9 +135,6 @@ impl Settings {
         Ok(NetworkPlan { ps3, pc, router })
     }
 
-    /// Validate tunnel fields. Call only when `self.tunnel.is_some()`.
-    /// All-or-nothing: a present-but-invalid tunnel config is an error,
-    /// never silently ignored.
     pub fn tunnel_plan(&self) -> Result<TunnelPlan, &'static str> {
         let t = self.tunnel.as_ref().ok_or("No tunnel settings.")?;
         let remote_ps3 = t
@@ -195,8 +151,7 @@ impl Settings {
         if !(1024..=65535).contains(&wire_port) {
             return Err("Use a tunnel port between 1024 and 65535.");
         }
-        // The wire peer must be a public endpoint; a private/loopback value
-        // is a misconfiguration (leftover from copying the LAN addresses).
+
         let wire_peer = t
             .wire_peer
             .trim()
@@ -210,9 +165,7 @@ impl Settings {
         if wire_peer.port() == 0 {
             return Err("The tunnel peer needs a port.");
         }
-        // Same-subnet guard: the remote PS3 must NOT be on OUR LAN — if it
-        // is, the player confused the two consoles' networks and the alias
-        // would collide with local routing.
+
         let mask = u32::MAX << (32 - self.prefix_len.min(31));
         let own_net = self
             .pc_ip
@@ -232,10 +185,6 @@ impl Settings {
         let mut material = [0u8; 32];
         material.copy_from_slice(&key);
 
-        // Port band: optional, but validated as strictly as everything
-        // else. The bounds mirror ps3_tunnel.rs (MAX_BAND_SOCKETS = 512):
-        // a fat-fingered range must fail at SAVE time, not at runtime
-        // when the binder silently forks half a thousand threads.
         let port_band = match &t.port_band {
             None => None,
             Some(band) => {
@@ -250,10 +199,7 @@ impl Settings {
                 if span > 512 {
                     return Err("Port band may span at most 512 ports.");
                 }
-                // Ports below 1024 need privileges the runtime usually has
-                // (the helper runs elevated), but a band there is almost
-                // certainly a typo — the observed console candidates are
-                // all ephemeral. Reject rather than warn.
+
                 if first < 1024 {
                     return Err("Port band ports must be 1024 or higher.");
                 }
@@ -277,19 +223,29 @@ impl Settings {
 
     #[cfg(windows)]
     pub fn path() -> io::Result<PathBuf> {
+
+        if let Some(p) = std::env::var_os("P2_MIDDLEWARE_SETTINGS") {
+            if !p.is_empty() {
+                return Ok(PathBuf::from(p));
+            }
+        }
         std::env::var_os("LOCALAPPDATA")
             .map(|p| PathBuf::from(p).join("P2Middleware/settings.toml"))
             .ok_or_else(|| io::Error::other("Windows local application folder is unavailable"))
     }
     #[cfg(not(windows))]
     pub fn path() -> io::Result<PathBuf> {
+
+        if let Some(p) = std::env::var_os("P2_MIDDLEWARE_SETTINGS") {
+            if !p.is_empty() {
+                return Ok(PathBuf::from(p));
+            }
+        }
         let home: PathBuf = {
             let sudo_home = || {
                 if nix::unistd::Uid::effective().is_root() {
                     std::env::var_os("SUDO_USER").and_then(|u| {
-                        // Root via plain sudo: reconstruct the calling user's
-                        // XDG config dir — /home/<user>/.config — since HOME
-                        // has been reset to /root.
+
                         let p = PathBuf::from("/home").join(&u).join(".config");
                         p.exists().then_some(p)
                     })
@@ -310,19 +266,22 @@ impl Settings {
     }
     pub fn load() -> io::Result<Self> {
         let p = Self::path()?;
-        match std::fs::read_to_string(p) {
-            Ok(text) if text.len() <= 8192 => toml::from_str(&text).map_err(|_| {
+        let loaded = match std::fs::read_to_string(p) {
+            Ok(text) if text.len() <= 8192 => toml::from_str::<Self>(&text).map_err(|_| {
                 io::Error::other("Saved settings are invalid. Review and save new settings.")
             }),
             Ok(_) => Err(io::Error::other("Saved settings are too large.")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(_) => Err(io::Error::other("Could not read saved settings.")),
-        }
+        }?;
+
+        let mut s = loaded;
+        s.sync_engine = false;
+        Ok(s)
     }
     pub fn save(&self) -> io::Result<()> {
         self.validate().map_err(io::Error::other)?;
-        // Also validate a present tunnel config so bad values cannot be
-        // persisted. Disabled (None) tunnels stay legal.
+
         if self.tunnel.is_some() {
             self.tunnel_plan().map_err(io::Error::other)?;
         }
@@ -330,24 +289,16 @@ impl Settings {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let text = toml::to_string_pretty(self)
             .map_err(|_| io::Error::other("Could not encode settings"))?;
-        write_settings_resilient(&path, &text)
+        write_settings_resilient(&path, &text)?;
+
+        crate::pairing_app::publish_current_settings(self.clone());
+        Ok(())
     }
 
-    /// Save the BASIC (LAN) settings without letting a stale/invalid
-    /// [tunnel] section veto the write. Used by the Confirm flow: a user
-    /// setting the PS3 IP must not be blocked by a leftover tunnel config
-    /// from an abandoned experiment — that config is already on disk and
-    /// stays byte-identical; re-pairing replaces it wholesale.
-    /// SAFETY: not silent — an invalid tunnel logs a loud warning, the
-    /// GUI notes it, and Bridge::start re-runs tunnel_plan() independently,
-    /// so an invalid tunnel can never be *used*, only stored.
     pub fn save_ignoring_invalid_tunnel(&self) -> io::Result<()> {
         self.validate().map_err(io::Error::other)?;
         if let Err(e) = self.tunnel_plan() {
-            // Only warn when a [tunnel] section is actually PRESENT but
-            // invalid — an absent section is the normal pre-pairing state
-            // in the SPAKE2 flow, not a problem (tunnel_plan() reports
-            // "No tunnel settings." for None, which was pure noise).
+
             if self.tunnel.is_some() {
                 eprintln!(
                     "[settings] WARNING: existing [tunnel] section is invalid ({e}) — \
@@ -359,16 +310,13 @@ impl Settings {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let text = toml::to_string_pretty(self)
             .map_err(|_| io::Error::other("Could not encode settings"))?;
-        write_settings_resilient(&path, &text)
+        write_settings_resilient(&path, &text)?;
+
+        crate::pairing_app::publish_current_settings(self.clone());
+        Ok(())
     }
 }
 
-/// Permission-healing settings write (non-sudo fix): an earlier sudo run
-/// leaves settings.toml owned by root; a plain write then fails with
-/// PermissionDenied for the regular user even though their config DIRECTORY
-/// is user-owned. Writing a sibling temp file and renaming it over the old
-/// entry only needs directory write access, so the stale root-owned file
-/// gets replaced cleanly. Any other write error propagates unchanged.
 pub(crate) fn write_settings_resilient(path: &std::path::Path, text: &str) -> io::Result<()> {
     match std::fs::write(path, text) {
         Ok(()) => Ok(()),

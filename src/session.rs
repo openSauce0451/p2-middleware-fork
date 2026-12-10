@@ -1,4 +1,3 @@
-//! One helper owner: cleanup on startup, apply on confirmation, cleanup on disconnect.
 use crate::{
     control::{self, Command, Lines},
     request::Request,
@@ -8,12 +7,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub trait Network {
     fn cleanup(&mut self) -> io::Result<()>;
     fn start(&mut self, request: Request) -> io::Result<()>;
-    /// Periodic upkeep while active; called often, so implementations rate-limit.
+
     fn maintain(&mut self) {}
     fn failed(&self) -> bool;
 }
 async fn event(pipe: &mut (impl AsyncWrite + Unpin), name: &str) {
-    // Reporting failures never prevent cleanup.
+
     let _ = control::send(pipe, &serde_json::json!({"event":name})).await;
 }
 pub async fn run(

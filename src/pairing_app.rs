@@ -1,17 +1,3 @@
-// =============================================================================
-// /src/pairing_app.rs — GUI-facing pairing orchestration (app crate).
-//
-// REV 1. Runs SPAKE2 pairing (LAN TCP or Internet rendezvous relay) on a
-// BACKGROUND THREAD so the egui UI never blocks, streaming human-readable
-// progress through an mpsc channel — the exact pattern `discover()` /
-// `self.discovery: Option<Receiver<..>>` already uses in main.rs.
-//
-// On success the outcome is merged into Settings (same discipline as
-// pairing_cli::merge_into_settings: written through serde, never
-// Settings::save(), because ps3_ip may legitimately be blank at pairing
-// time and validate() would reject the half-configured file).
-// =============================================================================
-
 use p2_bridge_core::pairing::{
     self, PairingError, PairingOutcome, PAIRING_WINDOW_SECS,
 };
@@ -20,32 +6,23 @@ use std::net::Ipv4Addr;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-/// TEMPORARY ROOT-ONLY STEAM CM BYPASS (user-directed 2026-12-04).
-///
-/// The PS3's CM leg works on VPN networks because the tunnel setup installs
-/// a journaled 162.254.192.0/19 route via the LAN router (specificity beats
-/// the VPN default). The standalone friends-fetch CM dial has no such help
-/// and dies in the VPN tunnel (documented Proton-exit behavior). When this
-/// process runs AS ROOT, wrap the standalone attempt in the SAME journaled
-/// ensure/remove pair tunnel_setup uses for the real tunnel — so pairing
-/// gets a working CM path without permanent route surgery. NON-ROOT runs
-/// are unaffected: the ensure call fails its privileged() check and we
-/// simply fall through to the WebAPI fallback, exactly as before.
-///
-/// SAFETY CONTRACT (same as tunnel_setup's own): journal-after-effect,
-/// teardown always removes exactly what was journalled, never a foreign or
-/// manually-installed route. Transient state lives only in the STEAM_STATE
-/// journal file, which the app's startup orphan recovery already knows how
-/// to clean (main.rs calls remove_steam_bypass() on stale journals).
+fn host_addr_is_rfc1918(spec: &str) -> bool {
+    spec.split(':')
+        .next()
+        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        .is_some_and(is_private_v4)
+}
+
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
 #[cfg(target_os = "linux")]
 fn with_temporary_steam_bypass<F>(f: F)
 where
     F: FnOnce() -> (),
 {
-    // Router + iface are needed by ensure_steam_bypass. Derive them the
-    // same way the confirm flow does: the PS3's home network comes from the
-    // loaded settings; fall back to the default route's gateway/device
-    // from /proc/net/route (readable without extra privileges).
+
     let known = std::fs::read_to_string("/proc/net/route").ok().and_then(|text| {
         let mut best: Option<(u64, String, String)> = None;
         for line in text.lines().skip(1) {
@@ -57,16 +34,7 @@ where
                     continue;
                 }
                 let Ok(metric) = col[7].parse::<u64>() else { continue };
-                // VPN-INTERFACE EXCLUSION (fix, 2026-12-04): the field log
-                // showed the wrapper deriving router 100.85.0.1 /
-                // pvpnksintrf0 — the VPN's OWN default route — while the
-                // real bypass route was already installed by the tunnel
-                // setup. Routing Valve traffic "around the VPN" THROUGH the
-                // VPN device is meaningless, and logging it as
-                // route_already_present misleads diagnosis. Skip the common
-                // tunnel-device families; if only they exist, we fall to
-                // no_default_route and the pre-existing route keeps serving
-                // the fetch untouched.
+
                 let iface_lower = col[0].to_ascii_lowercase();
                 if ["tun", "tap", "wg", "ppp", "pvpn"]
                     .iter()
@@ -83,7 +51,7 @@ where
         best.map(|(_, gw, iface)| (gw, iface))
     });
     let Some((router, iface)) = known else {
-        // No default route to bypass through — nothing sensible to install.
+
         p2_bridge_core::gateway::event(
             "friends_bypass_wrapper",
             serde_json::json!({
@@ -94,8 +62,7 @@ where
         f();
         return;
     };
-    // ensure: Ok(true) = we added it (must remove), Ok(false) = it already
-    // existed (NOT ours — leave untouched), Err = unprivileged or failure.
+
     let added = match crate::tunnel_setup::ensure_steam_bypass(&router, &iface) {
         Ok(true) => {
             p2_bridge_core::gateway::event(
@@ -144,8 +111,6 @@ where
     }
 }
 
-/// Windows: no route surgery exists for the Steam CM bypass (the Windows
-/// host handles VPN differently and the fetch falls back to WebAPI there).
 #[cfg(not(target_os = "linux"))]
 fn with_temporary_steam_bypass<F>(f: F)
 where
@@ -154,13 +119,11 @@ where
     f();
 }
 
-/// Where the peer should be found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {
     Lan,
     Internet,
-    /// REV: SPAKE2 frames ride Steam friend chat between the two signed-in
-    /// accounts. Requires a completed Steam sign-in on BOTH sides.
+
     Steam,
 }
 
@@ -170,17 +133,28 @@ pub enum Role {
     Joiner,
 }
 
-/// A progress line or a terminal result, consumed by the GUI's poll().
 #[derive(Debug)]
 pub enum PairMsg {
     Progress(String),
-    /// The host's 6-digit code, emitted as soon as it is generated.
+
     Code(String),
     Done(Result<PairingSummary, String>),
+
+    Invite(InvitePhase),
 }
 
-/// What the GUI needs after a successful pairing (PairingOutcome minus the
-/// fields already merged into Settings).
+#[derive(Debug, Clone)]
+pub enum InvitePhase {
+
+    Detected(Option<String>),
+
+    Negotiating,
+
+    Expired,
+
+    SkippedLive,
+}
+
 #[derive(Debug)]
 pub struct PairingSummary {
     pub role: Role,
@@ -191,8 +165,7 @@ pub struct PairingSummary {
 }
 
 fn local_context(settings: &crate::config::Settings) -> (Ipv4Addr, u8) {
-    // Stored prefix wins when valid; anything else (blank or fat-fingered
-    // settings) falls back to a sane /24 so alias selection never derails.
+
     let prefix = match settings.prefix_len {
         p @ 8..=30 => p,
         _ => 24,
@@ -217,9 +190,6 @@ fn summarize(role: Role, code: String, o: &PairingOutcome) -> PairingSummary {
     }
 }
 
-/// Parse a SteamID64: decimal ("76561198…") or 0x-hex ("0x01100001000…").
-/// Returns None for anything else (vanity names are NOT resolved — no
-/// silent ambiguity about whom we just shared a key with).
 fn parse_steamid(s: &str) -> Option<u64> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return u64::from_str_radix(hex, 16).ok();
@@ -261,25 +231,343 @@ fn describe_err(e: &PairingError) -> String {
     }
 }
 
-/// Convenience wrapper for the GUI: start the friends-list fetch on a
-/// background thread (never the UI thread — a CM logon takes seconds)
-/// and hand back a receiver carrying the resulting friend list (or the
-/// error as a friendly one-liner). Mirrors the spawn pattern of
-/// spawn_public_ip_lookup: fire once, drain in poll_pairing().
-///
-/// The GUI drops the receiver when it no longer needs the list (sign-out,
-/// transport switch away from Steam) — the detached thread then finishes
-/// quietly and its channel is garbage-collected.
+static TUNNEL_LIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static INVITE_AUTH: std::sync::Mutex<Option<p2_bridge_core::gateway::Authorization>> =
+    std::sync::Mutex::new(None);
+static INVITE_HINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_tunnel_live(live: bool) {
+    TUNNEL_LIVE.store(live, std::sync::atomic::Ordering::Release);
+}
+
+pub fn tunnel_health_alive() -> bool {
+    TUNNEL_LIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static LAN_DIRECT_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static PEER_LAN_CANDIDATE: std::sync::Mutex<Option<std::net::Ipv4Addr>> =
+    std::sync::Mutex::new(None);
+
+pub fn note_peer_lan_candidate(ip: Option<std::net::Ipv4Addr>) {
+    let Ok(mut cell) = PEER_LAN_CANDIDATE.lock() else { return };
+    *cell = ip;
+}
+
+fn peer_lan_in_our_subnet() -> bool {
+    let Ok(cell) = PEER_LAN_CANDIDATE.lock() else { return false };
+    let Some(candidate) = *cell else { return false };
+    let Some(settings) = current_merged_settings() else {
+        return false;
+    };
+    let (pc, prefix) = local_context(&settings);
+    same_subnet_prefix(candidate, pc, prefix)
+}
+
+fn same_subnet_prefix(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr, prefix: u8) -> bool {
+    if !a.is_private() || !b.is_private() {
+        return false;
+    }
+    let prefix = prefix.min(31) as u32;
+    let mask = u32::MAX << (32 - prefix);
+    (u32::from(a) & mask) == (u32::from(b) & mask)
+}
+
+static INVITE_CANCEL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static INVITE_CANCEL_ARC: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>> =
+    std::sync::Mutex::new(None);
+
+pub fn cancel_invite_pairing() {
+
+    if let Ok(guard) = INVITE_CANCEL_ARC.lock() {
+        if let Some(arc) = guard.as_ref() {
+            arc.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    INVITE_CANCEL.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn publish_invite_cancel_arc(arc: Option<Arc<std::sync::atomic::AtomicBool>>) {
+    if let Ok(mut cell) = INVITE_CANCEL_ARC.lock() {
+        *cell = arc;
+    }
+}
+
+fn invite_cancelled() -> bool {
+    INVITE_CANCEL.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static CONSOLES_CONNECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_consoles_connected(active: bool) {
+    CONSOLES_CONNECTED.store(active, std::sync::atomic::Ordering::Release);
+}
+
+pub fn consoles_connected_pub() -> bool {
+    CONSOLES_CONNECTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_lan_direct(active: bool) {
+    LAN_DIRECT_ACTIVE.store(active, std::sync::atomic::Ordering::Release);
+}
+
+fn lan_direct_active() -> bool {
+    LAN_DIRECT_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn lan_direct_active_pub() -> bool {
+    lan_direct_active()
+}
+
+pub fn set_invite_auto_auth(auth: Option<p2_bridge_core::gateway::Authorization>) {
+
+    let mut cell = INVITE_AUTH
+        .lock()
+        .unwrap_or_else(|p| {
+            let mut guard = p.into_inner();
+            *guard = None;
+            guard
+        });
+    match auth {
+        Some(a) => *cell = Some(a.duplicate_hardened()),
+        None => *cell = None,
+    }
+}
+
+pub fn set_invite_auto_hint(hint: Option<String>) {
+    let mut cell = INVITE_HINT.lock().unwrap_or_else(|p| p.into_inner());
+    *cell = hint;
+}
+
+fn invite_auto_auth() -> Option<p2_bridge_core::gateway::Authorization> {
+    INVITE_AUTH
+        .lock()
+        .ok()?
+        .as_ref()
+        .map(|a| a.duplicate_hardened())
+}
+
+fn invite_auto_hint() -> Option<String> {
+    INVITE_HINT.lock().ok()?.clone()
+}
+
+pub fn start_invite_auto_pairing(
+    settings_snapshot: crate::config::Settings,
+) -> Receiver<PairMsg> {
+    static INVITE_WORKER_RUNNING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    if INVITE_WORKER_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+
+        return rx;
+    }
+    std::thread::spawn(move || {
+        struct Release<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _release = Release(&INVITE_WORKER_RUNNING);
+
+        const HOLD_TICKS_MAX: u32 = 240;
+
+        'cycle: loop {
+        let mut held_ticks: u32 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(750));
+
+            if p2_bridge_core::invite_pairing::pending().is_none() {
+                held_ticks = 0;
+                continue;
+            }
+
+            if tunnel_health_alive() || lan_direct_active() || peer_lan_in_our_subnet() {
+                let _ = p2_bridge_core::invite_pairing::consume_pending();
+                let _ = p2_bridge_core::gateway::event(
+                    "invite_pairing_skipped",
+                    serde_json::json!({
+                        "reason": if tunnel_health_alive() {
+                            "tunnel_live"
+                        } else if lan_direct_active() {
+                            "lan_direct_session"
+                        } else {
+                            "peer_lan_candidate_in_our_subnet"
+                        },
+                    }),
+                );
+                tx.send(PairMsg::Progress(
+                    "Tunnel already established — invite needs no new pairing.".into(),
+                ))
+                .ok();
+                tx.send(PairMsg::Invite(InvitePhase::SkippedLive)).ok();
+                continue;
+            }
+
+            let blocked_reason: Option<&str> = if invite_auto_auth().is_none() {
+                Some("no_steam_sign_in")
+            } else if invite_auto_hint().is_none() {
+                Some("no_public_endpoint_hint")
+            } else {
+                None
+            };
+            let Some(reason) = blocked_reason else {
+
+                break;
+            };
+
+            held_ticks += 1;
+            if held_ticks >= HOLD_TICKS_MAX {
+
+                let _ = p2_bridge_core::invite_pairing::consume_pending();
+
+                let _ = p2_bridge_core::gateway::event(
+                    "invite_pairing_expired",
+                    serde_json::json!({"reason": reason}),
+                );
+                tx.send(PairMsg::Progress(
+                    "The game invite expired before this PC was ready \
+                     (Steam sign-in / public IP missing). Ask your friend to \
+                     send the invite again."
+                        .into(),
+                ))
+                .ok();
+                tx.send(PairMsg::Invite(InvitePhase::Expired)).ok();
+                continue 'cycle;
+            }
+            let _ = p2_bridge_core::gateway::event(
+                "invite_pairing_worker_blocked",
+                serde_json::json!({
+                    "reason": reason,
+                    "held_seconds": held_ticks * 750 / 1000,
+                }),
+            );
+            tx.send(PairMsg::Invite(InvitePhase::Detected(Some(if reason
+                == "no_steam_sign_in"
+            {
+                "sign in to Steam".to_string()
+            } else {
+                "public IP unknown".to_string()
+            }))))
+            .ok();
+            tx.send(PairMsg::Progress(if reason == "no_steam_sign_in" {
+                "Steam invite detected — sign in to Steam to pair automatically.".into()
+            } else {
+                "Steam invite detected — public IP unknown, cannot pair yet.".into()
+            }))
+            .ok();
+
+        }
+
+        let Some(auth) = invite_auto_auth() else { continue };
+        let Some(hint) = invite_auto_hint() else { continue };
+        let Some((is_host, lobby)) = p2_bridge_core::invite_pairing::pending() else {
+            continue;
+        };
+
+        let live_settings = current_merged_settings().unwrap_or_else(|| settings_snapshot.clone());
+        let (pc, prefix) = local_context(&live_settings);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        if invite_cancelled() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        INVITE_CANCEL.store(false, std::sync::atomic::Ordering::Release);
+        publish_invite_cancel_arc(Some(cancel.clone()));
+        let role_name = if is_host { "host" } else { "joiner" };
+
+        let _ = p2_bridge_core::gateway::event(
+            "invite_pairing_worker_claim",
+            serde_json::json!({
+                "tunnel_claimed": crate::tunnel_claim::claimed(),
+            }),
+        );
+        let _ = p2_bridge_core::gateway::event(
+            "invite_pairing_worker_start",
+            serde_json::json!({
+                "role": role_name,
+                "lobby": lobby,
+                "hint": hint,
+                "pc": pc.to_string(),
+                "prefix": prefix,
+            }),
+        );
+        tx.send(PairMsg::Progress(format!(
+            "Game invite detected — pairing automatically over Steam ({role_name})…"
+        )))
+        .ok();
+        tx.send(PairMsg::Invite(InvitePhase::Negotiating)).ok();
+
+        let outcome: Result<PairingOutcome, PairingError> = if is_host {
+            p2_bridge_core::invite_pairing::host_pair(
+                &auth, pc, prefix, Some(hint.clone()), Some(cancel),
+            )
+        } else {
+            p2_bridge_core::invite_pairing::joiner_pair(
+                &auth, pc, prefix, Some(hint.clone()), Some(cancel),
+            )
+        };
+
+        publish_invite_cancel_arc(None);
+
+        match outcome {
+            Ok(o) => {
+                let _ = p2_bridge_core::gateway::event(
+                    "invite_pairing_worker_ok",
+                    serde_json::json!({
+                        "role": role_name,
+                        "wire_peer": o.wire_peer,
+                        "alias": o.tunnel_alias.to_string(),
+                    }),
+                );
+                match merge_into_settings(&o, pc, prefix) {
+                    Ok(()) => {
+                        tx.send(PairMsg::Done(Ok(PairingSummary {
+                            role: if is_host { Role::Host } else { Role::Joiner },
+                            code: String::new(),
+                            tag: o.pairing_tag.clone(),
+                            wire_peer: o.wire_peer.clone(),
+                            tunnel_alias: o.tunnel_alias.to_string(),
+                        })))
+                        .ok();
+                    }
+                    Err(e) => {
+                        tx.send(PairMsg::Done(Err(format!(
+                            "Invite pairing succeeded, but settings could not be written: {e}"
+                        ))))
+                        .ok();
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = p2_bridge_core::gateway::event(
+                    "invite_pairing_worker_failed",
+                    serde_json::json!({
+                        "role": role_name,
+                        "human": describe_err(&e),
+                        "error_debug": format!("{:?}", e),
+                    }),
+                );
+                tx.send(PairMsg::Done(Err(describe_err(&e)))).ok();
+            }
+        }
+        }
+
+    });
+    rx
+}
+
 pub fn start_fetch_friends(
     steam_auth: &p2_bridge_core::gateway::Authorization,
 ) -> Receiver<Result<Vec<FriendEntry>, String>> {
-    // SINGLE-WORKER GUARD (fix #2, 2026-12-04): the log shows TWO identical
-    // cascades racing ~6 ms apart — two full standalone CM attempts, two
-    // WebAPI calls, two enrich passes. A process-wide atomic flag makes
-    // double-spawning impossible from ANY caller: a second concurrent call
-    // gets a closed (immediately-disconnected) channel, which the GUI's
-    // drain reads as Disconnected — treated as "fetch ended, keep list as
-    // is", never blocking the first worker's result.
+
     static FETCH_RUNNING: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     if FETCH_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -288,14 +576,10 @@ pub fn start_fetch_friends(
         return dummy_rx;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    // Hardened hand-off (SECURITY REV 2026-12-04): the round-trip buffer
-    // is wrapped in Zeroizing inside duplicate_hardened(), so BOTH tokens
-    // (refresh + access) are wiped after deserialization — the old plain-
-    // String buffer freed without erasure.
+
     let auth = steam_auth.duplicate_hardened();
     std::thread::spawn(move || {
-        // Release the flag when this worker finishes (any outcome), so a
-        // later fetch (e.g. re-entering the Steam toggle) can run again.
+
         struct Release<'a>(&'a std::sync::atomic::AtomicBool);
         impl Drop for Release<'_> {
             fn drop(&mut self) {
@@ -309,10 +593,7 @@ pub fn start_fetch_friends(
                 return;
             }
         }
-        // STANDALONE CM under the temporary root-only bypass (when this
-        // process is privileged, the journaled 162.254.192.0/19 route
-        // beats the VPN default for the duration of the attempt; non-root
-        // runs fall straight through unchanged).
+
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let last_err = {
             let mut captured: Option<String> = None;
@@ -335,8 +616,7 @@ pub fn start_fetch_friends(
                 let _ = tx.send(Ok(list));
             }
             Err(_) => {
-                // All three failed: report the standalone CM failure text —
-                // the most diagnosable of the lot.
+
                 let _ = tx.send(Err(last_err));
             }
         }
@@ -363,36 +643,23 @@ fn describe_fetch_err(e: FetchFriendsError) -> String {
     }
 }
 
-/// Security policy requested explicitly: NO STALE KEYS. A failed or
-/// cancelled attempt invalidates the previous [tunnel] section entirely —
-/// whatever key sits in settings.toml afterwards is ALWAYS the product of a
-/// completed handshake. (The previous file survives in settings.toml.bak
-/// for disaster recovery, but the active config never reuses an old key.)
 pub fn invalidate_tunnel_settings() -> Result<(), std::io::Error> {
-    let mut settings = crate::config::Settings::load().unwrap_or_default();
+    let mut settings = current_merged_settings()
+        .or_else(|| crate::config::Settings::load().ok())
+        .unwrap_or_default();
     settings.tunnel = None;
-    let path = crate::config::Settings::path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if path.exists() {
-        let bak = path.with_extension("toml.bak");
-        let _ = std::fs::copy(&path, &bak);
-    }
-    let text = toml::to_string_pretty(&settings)
-        .map_err(|_| std::io::Error::other("Could not encode settings"))?;
-    std::fs::write(&path, text)?;
+
+    publish_merged_settings(settings);
     Ok(())
 }
 
-/// Spawn the whole pairing flow. Fire-and-forget for the GUI thread.
 pub fn start_pairing(
     role: Role,
     reach: Reach,
-    code_input: Option<String>, // joiner only; host generates
-    relay_addr: String,         // relay "ip:port" / host LAN IP / peer SteamID (Steam)
-    public_hint: Option<String>, // own public wire endpoint "ip:port" (Internet/Steam)
-    steam_auth: Option<p2_bridge_core::gateway::Authorization>, // own sign-in (Steam mode only)
+    code_input: Option<String>,
+    relay_addr: String,
+    public_hint: Option<String>,
+    steam_auth: Option<p2_bridge_core::gateway::Authorization>,
     settings_snapshot: crate::config::Settings,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     tx: Sender<PairMsg>,
@@ -406,8 +673,7 @@ pub fn start_pairing(
             let code = match (&role, code_input) {
                 (Role::Host, _) => {
                     let c = pairing::generate_code();
-                    // The big code display consumes PairMsg::Code; a duplicate
-                    // "Pairing code:" line in the log is noise, so none here.
+
                     tx.send(PairMsg::Code(c.clone())).ok();
                     c
                 }
@@ -432,8 +698,7 @@ pub fn start_pairing(
                         .ok();
                         pairing::pair_host_with_code(pc, prefix, &code, Some(cancel.clone()))
                     } else {
-                        // LAN join dials the host PC directly; the relay field
-                        // doubles as "host IP" input on the GUI.
+
                         let host_ip: std::net::IpAddr = relay_addr
                             .trim()
                             .parse()
@@ -462,13 +727,23 @@ pub fn start_pairing(
                             "Looking for the host via {relay_addr} …"
                         )))
                         .ok();
-                        pairing::pair_join_internet(&relay_addr, pc, prefix, &code, Some(cancel.clone()))
+
+                        let lan_hint = host_addr_is_rfc1918(&relay_addr);
+                        let result =
+                            pairing::pair_join_internet(&relay_addr, pc, prefix, &code, Some(cancel.clone()));
+                        if lan_hint && result.is_err() {
+                            return Err(concat!(
+                                "Could not reach the host via the relay. ",
+                                "That address looks like a LAN address — use ",
+                                "the LAN option (enter the host PC's LAN IP) ",
+                                "for same-network pairing."
+                            ).into());
+                        }
+                        result
                     }
                 }
                 Reach::Steam => {
-                    // Preconditions: signed-in credential + a stated public
-                    // endpoint (both sides — chat carries no observed
-                    // address to fall back on).
+
                     let Some(auth) = &steam_auth else {
                         return Err("Sign in to Steam first (Steam account section).".into());
                     };
@@ -479,9 +754,7 @@ pub fn start_pairing(
                                 .into(),
                         );
                     };
-                    // Parse the peer SteamID: decimal ("7656119...") or
-                    // 0x-prefixed hex. Host passes an empty field (the
-                    // joiner's id is adopted from the first frame).
+
                     let peer_steamid: u64 = if relay_addr.trim().is_empty() {
                         if is_host {
                             0
@@ -529,22 +802,11 @@ pub fn start_pairing(
                 }
             };
 
-            // LENIENT POLICY: a failed attempt KEEPS the previous tunnel
-            // working. Invalidation happens only on the joiner's THIRD
-            // consecutive failed attempt (tracked by the GUI, which knows
-            // the role and reloads state) — see main.rs poll_pairing().
             let outcome = outcome.map_err(|e| describe_err(&e))?;
 
-            // Merge + write BEFORE reporting success, so a failed write
-            // surfaces as an error rather than a false "Paired!".
             merge_into_settings(&outcome, pc, prefix)
                 .map_err(|e| format!("Paired, but settings could not be written: {e}"))?;
 
-            // No extra log line here: the GUI already prints a friendly
-            // success summary (alias + peer) from PairingSummary, and the
-            // key tag is intentionally NOT displayed — it is a correlatable
-            // identifier of this session's key and serves no purpose unless
-            // two players compare it by voice, which they never asked for.
             Ok(summarize(role, code, &outcome))
         };
 
@@ -553,8 +815,23 @@ pub fn start_pairing(
     });
 }
 
-/// Same discipline as pairing_cli::merge_into_settings: direct serde TOML
-/// write, backup first, never Settings::save() (ps3_ip may be blank).
+static MERGED_SETTINGS: std::sync::Mutex<Option<crate::config::Settings>> =
+    std::sync::Mutex::new(None);
+
+pub fn current_merged_settings() -> Option<crate::config::Settings> {
+    MERGED_SETTINGS.lock().ok()?.clone()
+}
+
+fn publish_merged_settings(settings: crate::config::Settings) {
+    if let Ok(mut cell) = MERGED_SETTINGS.lock() {
+        *cell = Some(settings);
+    }
+}
+
+pub fn publish_current_settings(settings: crate::config::Settings) {
+    publish_merged_settings(settings);
+}
+
 fn merge_into_settings(
     outcome: &PairingOutcome,
     pc: Ipv4Addr,
@@ -562,11 +839,13 @@ fn merge_into_settings(
 ) -> Result<(), std::io::Error> {
     use crate::config::{PortBand, Settings, TunnelSettings};
 
-    let mut settings = Settings::load().unwrap_or_default();
+    let mut settings = current_merged_settings()
+        .or_else(|| Settings::load().ok())
+        .unwrap_or_default();
 
     settings.pc_ip = pc.to_string();
     settings.prefix_len = prefix;
-    // Keep a stored router IP; fill only when none is recorded.
+
     if settings.router_ip.trim().is_empty() {
         if let Some(router) = pairing::default_gateway().ok() {
             settings.router_ip = router.to_string();
@@ -588,24 +867,10 @@ fn merge_into_settings(
         stun_advertise: None,
     });
 
-    let path = Settings::path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if path.exists() {
-        let bak = path.with_extension("toml.bak");
-        let _ = std::fs::copy(&path, &bak);
-    }
-    let text = toml::to_string_pretty(&settings)
-        .map_err(|_| std::io::Error::other("Could not encode settings"))?;
-    // Non-sudo fix: after a sudo run the settings file can be root-owned;
-    // go through the same permission-healing write Settings::save() uses.
-    crate::config::write_settings_resilient(&path, &text)?;
-    // Field-test tap: what actually landed in settings.toml. Non-secret
-    // facts only — the key, the pairing code and the key tag NEVER appear.
+    publish_merged_settings(settings.clone());
+
     eprintln!(
-        "{{\"event\":\"pairing_settings_written\",\"data\":{{\"path\":{:?},\"remote_ps3\":\"{}\",\"remote_port\":{},\"wire_port\":{},\"wire_peer\":\"{}\",\"port_band\":\"61700-61800\",\"catch_all_port\":27051,\"advertised_port\":{:?}}}}}",
-        path.display(),
+        "{{\"event\":\"pairing_settings_merged_in_memory\",\"data\":{{\"remote_ps3\":\"{}\",\"remote_port\":{},\"wire_port\":{},\"wire_peer\":\"{}\",\"port_band\":\"61700-61800\",\"catch_all_port\":27051,\"advertised_port\":{:?}}}}}",
         outcome.tunnel_alias,
         outcome.remote_port,
         27050,

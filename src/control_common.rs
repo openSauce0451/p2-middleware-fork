@@ -1,6 +1,3 @@
-// src/control_common.rs
-//! Shared control protocol types (cross-platform)
-
 use serde::{Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,7 +24,6 @@ use crate::request::Request;
 
 const LIMIT: usize = 16384;
 
-/// Bounded frame reader for line-delimited JSON
 #[derive(Default)]
 pub struct Lines {
     pending: Vec<u8>,

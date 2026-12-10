@@ -1,23 +1,3 @@
-//! Windows transport: named pipes with DACL + peer verification.
-//!
-//! Mirrors control_linux.rs: same framing (`Lines`, `send`, `Command` via
-//! control_common), same name grammar (`p2-<parent>-<32 hex>`), same rule
-//! that a peer is trusted only when the kernel reports the exact process
-//! identity we expect.
-//!
-//!   Linux                             Windows
-//!   -------------------------------   --------------------------------------
-//!   Unix socket in a 0700 per-user    \\.\pipe\p2-<pid>-<rand>, created
-//!   directory                          first-instance-only (squatters fail)
-//!                                     under a DACL admitting only SYSTEM,
-//!                                     Administrators and the current user
-//!   SO_PEERCRED uid == 0 (root        GetNamedPipeClientProcessId == the
-//!   helper)                            exact PID UAC launched for us
-//!   SO_PEERCRED pid == parent         GetNamedPipeServerProcessId == the
-//!                                     pid passed to us via --parent
-//!
-//! Remote clients are rejected (tokio's PIPE_REJECT_REMOTE_CLIENTS default).
-
 use rand::RngCore;
 use std::{io, os::windows::io::AsRawHandle, ptr};
 use tokio::net::windows::named_pipe::{
@@ -44,7 +24,6 @@ fn bad_name() -> io::Error {
     io::Error::other("invalid_pipe_name")
 }
 
-/// Random, unguessable pipe name for `parent`.
 pub fn pipe_name(parent: u32) -> String {
     let mut random = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut random);
@@ -52,8 +31,6 @@ pub fn pipe_name(parent: u32) -> String {
     format!(r"\\.\pipe\p2-{parent}-{suffix}")
 }
 
-/// The grammar has no quotes, spaces or shell metacharacters, so the name is
-/// safe to pass through ShellExecuteEx as `--pipe <name>`.
 pub fn validate_name(name: &str, parent: u32) -> io::Result<()> {
     const ROOT: &str = r"\\.\pipe\";
     let file = name.strip_prefix(ROOT).ok_or_else(bad_name)?;
@@ -69,7 +46,6 @@ pub fn validate_name(name: &str, parent: u32) -> io::Result<()> {
     }
 }
 
-/// SID string of the current token's user, for the pipe DACL.
 fn user_sid() -> io::Result<String> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     unsafe {
@@ -115,8 +91,6 @@ fn user_sid() -> io::Result<String> {
     }
 }
 
-/// SECURITY_ATTRIBUTES admitting only SYSTEM, Administrators and the current
-/// user. Freed on drop; the kernel copies the descriptor at create time.
 struct PipeSecurity {
     attributes: SECURITY_ATTRIBUTES,
     descriptor: *mut core::ffi::c_void,
@@ -161,28 +135,20 @@ impl Drop for PipeSecurity {
     }
 }
 
-/// First-instance-only listener. An existing pipe with this name fails
-/// creation loudly instead of being silently shared. The returned server's
-/// inherent `async fn connect(&mut self)` waits for the helper, after which
-/// the caller runs `verify_client` before sending anything.
 pub fn server(name: &str) -> io::Result<NamedPipeServer> {
     validate_name(name, std::process::id())?;
     let mut security = PipeSecurity::new()?;
-    // SAFETY: `security` outlives this call, and the kernel copies the
-    // security descriptor at pipe creation, so the freed-on-drop original
-    // never outlives the descriptor the pipe actually uses.
+
     let pipe = unsafe {
         ServerOptions::new()
             .first_pipe_instance(true)
-            // Default, stated for clarity: remote clients are refused.
+
             .reject_remote_clients(true)
             .create_with_security_attributes_raw(name, security.raw())
     }?;
     Ok(pipe)
 }
 
-/// Controller side: the connected client must be the exact process that UAC
-/// launched for us, identified by the kernel — not a name we parsed.
 pub fn verify_client(pipe: &NamedPipeServer, process: u32) -> io::Result<()> {
     let mut client = 0;
     if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client) } == 0 {
@@ -191,7 +157,6 @@ pub fn verify_client(pipe: &NamedPipeServer, process: u32) -> io::Result<()> {
     check(client, process)
 }
 
-/// Helper side: the pipe must be served by the process that launched us.
 pub fn verify_server(pipe: &NamedPipeClient, parent: u32) -> io::Result<()> {
     let mut server = 0;
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } == 0 {
@@ -211,12 +176,9 @@ fn check(found: u32, expected: u32) -> io::Result<()> {
     }
 }
 
-/// Helper side: connect to the controller's pipe and verify the far end is
-/// the launching process (the pid from `--parent`).
 pub fn client(name: &str, parent: u32) -> io::Result<NamedPipeClient> {
     validate_name(name, parent)?;
-    // The instance is reserved for us; tolerate a busy instance briefly in
-    // case the controller has not finished creating it yet.
+
     for _ in 0..100 {
         match ClientOptions::new().open(name) {
             Ok(pipe) => {
@@ -258,7 +220,7 @@ mod tests {
             runtime.block_on(async {
                 let mut server = server(&server_name).unwrap();
                 server.connect().await.unwrap();
-                // The client is this very test process.
+
                 verify_client(&server, pid).unwrap();
                 let mut lines = Lines::default();
                 let line = lines.next(&mut server).await.unwrap().unwrap();

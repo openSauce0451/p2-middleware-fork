@@ -29,8 +29,10 @@ try {
     $result = switch ($request.operation) {
         'native_addresses_free' {
             $found=@(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -in @($a.addresses) })
-            if($found.Count -ne 0){throw 'Native address already present'}
-            $true;break
+            if($found.Count -eq 0){$true;break}
+            $complete = $found.Count -eq @($a.addresses).Count -and @($found | Select-Object -ExpandProperty InterfaceIndex | Sort-Object -Unique).Count -eq 1
+            if($complete){'adopted'}else{throw 'Native address already present'}
+            break
         }
         {$_ -in 'native_rule_add','native_rule_remove'} {
             if(-not $admin){throw 'Administrator required'}

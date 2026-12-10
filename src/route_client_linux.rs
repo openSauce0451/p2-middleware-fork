@@ -1,5 +1,3 @@
-//! Linux RouteClient: controls the elevated `p2-route` helper over a Unix socket.
-
 use crate::{
     config::Settings,
     control_common::{send, Command as ControlCmd, Lines},
@@ -127,7 +125,6 @@ fn control_loop(
             .to_str()
             .ok_or_else(|| io::Error::other("socket_path"))?;
 
-        // Bind before launching, so the helper cannot race ahead of the listener.
         let server = control_linux::server(path)?;
 
         let _ = tx_events.send("Approve the system prompt to start the network helper.");
@@ -158,7 +155,7 @@ fn control_loop(
 
         loop {
             if stopped.load(Ordering::Acquire) && stop_sent.is_none() {
-                // Keep reading recovery events after requesting stop.
+
                 send(&mut stream, &ControlCmd::Stop).await?;
                 stop_sent = Some(Instant::now());
             }
@@ -193,7 +190,7 @@ fn control_loop(
                     }
                 }
                 Ok(Ok(None)) | Ok(Err(_)) => {
-                    // Socket closure can precede process exit by a few scheduler ticks.
+
                     for _ in 0..30 {
                         if let Some(status) = child.try_wait()? {
                             return Ok(status.success());
@@ -215,7 +212,7 @@ fn control_loop(
 fn friendly(line: &str) -> Option<&'static str> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     Some(match value["event"].as_str()? {
-        "session_clean" => "Network cleanup complete. Ready for a PS3 address.",
+        "session_clean" => "Network cleanup complete. No network changes are active.",
         "route_ready" => "Linux gateway is active. Set the PS3 gateway to this PC.",
         "restoring" => "Restoring the previous network settings...",
         "restored" => "Previous network settings restored.",
@@ -233,7 +230,7 @@ fn friendly(line: &str) -> Option<&'static str> {
 
 impl Drop for RouteClient {
     fn drop(&mut self) {
-        // Worker requests cleanup; socket closure unblocks the helper if it stalls.
+
         self.stop.store(true, Ordering::Release);
     }
 }

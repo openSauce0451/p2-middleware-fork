@@ -29,7 +29,16 @@ try {
         }
         'secure_store' {
             if(-not $admin){throw 'Administrator required'}
-            $folder=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'P2Middleware'
+            $base=[Environment]::GetFolderPath('CommonApplicationData')
+            $name='P2Middleware'
+            if($null -ne $a.slot){
+                $slotText=[string]$a.slot
+                if($slotText -notmatch '^[0-9]{1,2}$'){throw 'Invalid store slot'}
+                $slot=[int]$slotText
+                if($slot -lt 1 -or $slot -gt 15){throw 'Invalid store slot'}
+                $name='P2Middleware-'+$slot
+            }
+            $folder=Join-Path $base $name
             if(-not [IO.Directory]::Exists($folder)){
                 $security=[Security.AccessControl.DirectorySecurity]::new()
                 $security.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
@@ -59,6 +68,5 @@ try {
     }
     ConvertTo-Json -InputObject $result -Compress -Depth 8
 } catch {
-    # Do not echo arbitrary Windows output, paths or exception contents to the desktop.
     exit 1
 }
