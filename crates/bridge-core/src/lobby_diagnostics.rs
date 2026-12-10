@@ -1,16 +1,8 @@
-//! Fail-open lobby-list diagnostics and explicit opt-in PS3 query widening.
-//!
-//! Field numbers: SteamDatabase/Protobufs at
-//! 6c35e1ad6b5401e4f95cd0923e8145a23613516c,
-//! steam/steammessages_clientserver_mms.proto, CMsgClientMMSGetLobbyList{,Response}.
-//! EMsg IDs: retained SteamKit 2049844fdf746420c9f31a9575d4b75c40a5d575.
-//! This is schema-based synthetic coverage; no historical PS3 bodies were retained.
 use crate::{bad, protocol as p};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::io;
 
-/// Experimental query widening only; it does not relax any game/version check.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchPlatform {
     #[default]
@@ -72,7 +64,6 @@ fn fields(bytes: &[u8]) -> io::Result<Vec<p::Field<'_>>> {
     Ok(fields)
 }
 
-// Reject ambiguous singular fields and incorrect wire types only in the diagnostic.
 fn singular<'a>(fields: &'a [p::Field<'a>], n: u32, wire: u8) -> io::Result<Option<&'a [u8]>> {
     let mut matches = fields.iter().filter(|f| f.number == n);
     let Some(field) = matches.next() else {
@@ -114,8 +105,7 @@ fn filter(bytes: &[u8]) -> io::Result<Value> {
     let key = singular(&f, 1, 2)?.unwrap_or_default();
     let value = singular(&f, 2, 2)?.unwrap_or_default();
     let filter_type = uint(&f, 4)?;
-    // Emit only fixed categories and allowlisted enum words. Unknown keys/values
-    // can contain player identities or arbitrary metadata, so never print them.
+
     let (category, words): (&str, &[&str]) = match key {
         b"game:platform" | b"/game:platform" | b"game/platform" => (
             "platform",
@@ -221,7 +211,7 @@ fn decode(message: &[u8]) -> io::Result<Value> {
             if field.wire != 2 {
                 return Err(bad("diagnostic_lobby_wire"));
             }
-            // Validate protobuf shape without reading identities or metadata.
+
             fields(field.value)?;
             count += 1;
         }
@@ -234,8 +224,6 @@ fn decode(message: &[u8]) -> io::Result<Value> {
     }
 }
 
-/// An invalid/oversized body produces a constant unavailable marker. No error is
-/// propagated to the relay, and no byte of the original message is changed.
 pub fn summarize(message: &[u8]) -> Option<Value> {
     let id = p::id(message).ok()?;
     if ![6604, 6607, 6608].contains(&id) {
@@ -246,8 +234,6 @@ pub fn summarize(message: &[u8]) -> Option<Value> {
     ))
 }
 
-// Empty-key string value3, comparison0, filter_type4. This independent literal
-// follows the pinned SteamKit DistanceFilter serializer and enum contract.
 const WORLDWIDE_FILTER: &[u8] = b"\x32\x09\x0a\x00\x12\x013\x18\x00\x20\x04";
 
 struct Rewrite {
@@ -267,8 +253,6 @@ impl Rewrite {
     }
 }
 
-// Validate every candidate before constructing any changed bytes, so combined
-// platform/distance adaptation is atomic when either candidate is unsupported.
 fn widen(
     message: &[u8],
     platform: SearchPlatform,
@@ -300,7 +284,7 @@ fn widen(
         let filter = fields(field.value)?;
         let key = singular(&filter, 1, 2)?;
         let value = singular(&filter, 2, 2)?;
-        // Do not truncate large varints into a recognized comparison/type.
+
         let comparison = uint(&filter, 3)?;
         let filter_type = uint(&filter, 4)?;
         if platform == SearchPlatform::Any
@@ -355,8 +339,7 @@ fn widen(
     if f.len() - remove.len() + usize::from(distance_action == "added_worldwide") > MAX_FIELDS {
         return Err(bad("widen_result_field_limit"));
     }
-    // Preserve even noncanonical-but-valid encodings of the message/header and
-    // retained fields, rather than rebuilding through generated protobuf code.
+
     let mut changed = message[..8 + header.len()].to_vec();
     for (index, field) in f.iter().enumerate() {
         if !remove.contains(&index) {
@@ -381,8 +364,6 @@ fn widen(
     })
 }
 
-/// Never propagates a query-adaptation error to relay. Original and effective
-/// diagnostics contain only the same allowlisted, bounded fields as summarize.
 pub fn adapt(message: &[u8], policy: SearchPlatform) -> (Cow<'_, [u8]>, Option<Value>) {
     adapt_with_distance(message, policy, SearchDistance::Preserve)
 }

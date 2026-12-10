@@ -1,68 +1,24 @@
-//! Passive invite-observation tap (Phase 0 of invite-driven pairing).
-//!
-//! PURPOSE: identify exactly which EMsg the PS3's in-game "invite friend"
-//! and "invite accepted" events ride on, with full hex dumps, so the
-//! automatic SPAKE2 trigger can be wired against observed reality rather
-//! than assumption. PURE OBSERVATION: no byte of console traffic is ever
-//! altered, withheld, or synthesized by this module.
-//!
-//! CANDIDATE SET (researched 2026-12-04, from the LOCAL SteamKit checkout):
-//!   6621 ClientMMSInviteToLobby   — primary invite candidate
-//!        body CMsgClientMMSInviteToLobby { app_id=1 (u32),
-//!        steam_id_lobby=2 (fixed64), steam_id_user_invited=3 (fixed64) }
-//!   6619 ClientMMSUserJoinedLobby — primary accept candidate
-//!        body { app_id=1, steam_id_lobby=2 (fixed64),
-//!        steam_id_user=3 (fixed64), persona_name=4 (string) }
-//!   6620 ClientMMSUserLeftLobby    — teardown counterpart
-//!   6603 ClientMMSJoinLobby       — console actually joining (joiner leg)
-//!        body { app_id=1, steam_id_lobby=2 (fixed64), persona_name=3,
-//!        network_ping_location=4, cell_id=5 }
-//!   6604 ClientMMSJoinLobbyResponse — join result (members list)
-//!   6611 ClientMMSGetLobbyData     — metadata request
-//!   6612 ClientMMSLobbyData       — the member-metadata push (peer
-//!        addresses!) — CMsgClientMMSLobbyData { app_id=1,
-//!        steam_id_lobby=2 (fixed64), members=3 (repeated Member
-//!        { steam_id=1 fixed64, persona_name=2, metadata_kv=3, metadata=4 }) }
-//!   6605/6606 ClientMMSLeaveLobby{,Response} — context completeness
-//!   718  ClientFriendMsg           — only in case the overlay's invite
-//!        button rides the friend-message family instead (unlikely; cheap)
-//! EMsg ids: SteamKit Resources/SteamLanguage/emsg.steamd (MMSBase 6600).
-//! Field shapes: SteamKit2/Base/Generated/SteamMsgClientServerMMS.cs.
-//!
-//! PRIVACY: hex dumps carry lobby/member data (SteamIDs, names, possibly
-//! network addresses). They go to stderr like every other diagnostic
-//! event, never to a persisted log file. The tap is temporary scaffolding
-//! for Phase 0; remove or gate it once the trigger grammar is confirmed.
-
 use crate::protocol as p;
 use serde_json::{json, Value};
 
-/// EMsg ids this tap cares about (see module header for provenance).
 pub const WATCHED: [u32; 10] = [6603, 6604, 6605, 6606, 6611, 6612, 6619, 6620, 6621, 718];
 
-/// True when the message's EMsg is in the watched candidate set.
 pub fn watched(id: u32) -> bool {
     WATCHED.contains(&id)
 }
 
-/// Fixed64 field extractor (steamids are fixed64 = wire type 1). Returns
-/// None when the field is absent, wrong-wired, or too short.
 fn fixed64(fields: &[p::Field<'_>], n: u32) -> Option<u64> {
     let f = fields.iter().find(|f| f.number == n && f.wire == 1)?;
     let bytes: [u8; 8] = f.value.get(..8)?.try_into().ok()?;
     Some(u64::from_le_bytes(bytes))
 }
 
-/// Varint field extractor (app_id etc.).
 fn varint(fields: &[p::Field<'_>], n: u32) -> Option<u64> {
     let f = fields.iter().find(|f| f.number == n && f.wire == 0)?;
     let mut off = 0usize;
     p::varint(f.value, &mut off).ok()
 }
 
-/// One watched message -> a diagnostic Value (decoded summary) or None if
-/// the body defies parsing. NEVER fails the relay: worst case the audit
-/// says status:"unavailable".
 pub fn summarize(id: u32, message: &[u8]) -> Option<Value> {
     if !watched(id) {
         return None;
@@ -100,15 +56,25 @@ pub fn summarize(id: u32, message: &[u8]) -> Option<Value> {
                 "app_id": app_id,
                 "steam_id_lobby": fixed64(&fields, 2)?,
             }),
+            6605 => json!({
+                "kind": "leave_lobby",
+
+                "field1_varint": varint(&fields, 1),
+                "steam_id_lobby": fixed64(&fields, 2)?,
+            }),
+            6606 => json!({
+                "kind": "leave_lobby_response",
+                "field1_varint": varint(&fields, 1),
+                "steam_id_lobby": fixed64(&fields, 2)?,
+                "eresult": varint(&fields, 3),
+            }),
             6611 => json!({
                 "kind": "get_lobby_data",
                 "app_id": app_id,
                 "steam_id_lobby": fixed64(&fields, 2)?,
             }),
             6612 => {
-                // Count members; DO NOT print their metadata (identities +
-                // possibly network addresses — the hex dump below carries
-                // the evidence for offline analysis, the summary stays lean).
+
                 let members = fields
                     .iter()
                     .filter(|f| f.number == 3 && f.wire == 2)
@@ -117,6 +83,7 @@ pub fn summarize(id: u32, message: &[u8]) -> Option<Value> {
                     "kind": "lobby_data_push",
                     "app_id": app_id,
                     "steam_id_lobby": fixed64(&fields, 2)?,
+                    "steam_id_owner": fixed64(&fields, 7),
                     "member_count": members,
                 })
             }
@@ -129,9 +96,17 @@ pub fn summarize(id: u32, message: &[u8]) -> Option<Value> {
         Some(summary)
     })()
     .unwrap_or_else(|| json!({"kind":"unavailable","reason":"parse_failed"}));
+
+    let kind = decode.get("kind").cloned().unwrap_or(Value::Null);
+    let is_game_invite = matches!(
+        decode.get("kind").and_then(|k| k.as_str()),
+        Some("invite_to_lobby") | Some("join_lobby_request")
+    );
     Some(json!({
         "emsg": id,
         "bytes": message.len(),
+        "kind": kind,
+        "is_game_invite": is_game_invite,
         "summary": decode,
     }))
 }
@@ -140,12 +115,10 @@ pub fn summarize(id: u32, message: &[u8]) -> Option<Value> {
 mod tests {
     use super::*;
 
-    /// Build a protobuf message via the crate's own encoder, mirroring the
-    /// CM's serialization: fixed64 = wire type 1 (8 raw LE bytes).
     fn build(emsg: u32, app_id: u64, lobby: u64, invited: u64) -> Vec<u8> {
         let mut body = Vec::new();
         p::vi(1, app_id, &mut body);
-        // fixed64: field<<3 | 1, then 8 LE bytes
+
         body.push(2 << 3 | 1);
         body.extend_from_slice(&lobby.to_le_bytes());
         body.push(3 << 3 | 1);
@@ -158,8 +131,8 @@ mod tests {
         for id in [6603, 6604, 6605, 6606, 6611, 6612, 6619, 6620, 6621, 718] {
             assert!(watched(id));
         }
-        assert!(!watched(6607)); // regular lobby search, not an invite path
-        assert!(!watched(800)); // chat invite — ruled out
+        assert!(!watched(6607));
+        assert!(!watched(800));
     }
 
     #[test]
@@ -174,6 +147,26 @@ mod tests {
     }
 
     #[test]
+    fn game_invite_marker_is_true_for_6621_and_6603() {
+        let msg = build(6621, 620, 7, 42);
+        let v = summarize(6621, &msg).unwrap();
+        assert_eq!(v["is_game_invite"], true);
+        assert_eq!(v["kind"], "invite_to_lobby");
+
+        let msg = build(6603, 620, 7, 42);
+        let v = summarize(6603, &msg).unwrap();
+        assert_eq!(v["is_game_invite"], true);
+    }
+
+    #[test]
+    fn game_invite_marker_is_false_for_routine_traffic() {
+        let msg = build(6605, 620, 7, 42);
+        let v = summarize(6605, &msg).unwrap();
+        assert_eq!(v["is_game_invite"], false);
+        assert_eq!(v["kind"], "leave_lobby");
+    }
+
+    #[test]
     fn joined_decodes_user() {
         let msg = build(6619, 620, 7, 42);
         let v = summarize(6619, &msg).unwrap();
@@ -183,8 +176,7 @@ mod tests {
 
     #[test]
     fn malformed_body_is_unavailable_never_panic() {
-        // 6621 with a truncated body: proto() or fields() fails -> the
-        // unwrap_or_else arm must produce status unavailable.
+
         let garbage = vec![0u8; 12];
         let v = summarize(6621, &garbage).unwrap();
         assert_eq!(v["summary"]["kind"], "unavailable");

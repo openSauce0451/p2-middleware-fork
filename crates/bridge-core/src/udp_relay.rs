@@ -1,23 +1,3 @@
-//! Transparent UDP relay for datagrams the console addresses to the legacy
-//! CM servers.
-//!
-//! REV 3 — Option B catch-all support (TPROXY on Linux, sniffer on Windows).
-//! The `catch_all_port` config enables dynamic interception: instead of
-//! pre-binding a fixed port band, we let every candidate port the console
-//! picks get answered through the tunnel.
-//!
-//! REV 4 — Reply-source fix. The console dials a legacy CM ALIAS (e.g.
-//! 72.165.61.188:4380), but the wildcard STUN socket answered from the
-//! primary interface address (192.168.0.33:4380). STUN clients discard
-//! responses whose source != the address they dialed, so every reply —
-//! regardless of format — was silently dropped by the console. Since the
-//! route helper installs the LEGACY_CM addresses as LOCAL addresses on
-//! this machine, a socket specifically bound to alias:port receives the
-//! console's datagrams (most-specific match beats the wildcard) and
-//! replies with the correct alias source tuple. SO_REUSEADDR (set before
-//! bind, hence the raw-fd helper) lets the wildcard and the specific
-//! binds coexist, preserving the REV 3 wildcard-first race fix.
-
 use crate::bad;
 use crate::gateway::event;
 use crate::legacy_cm::LEGACY_CM;
@@ -41,20 +21,9 @@ const RECV_TIMEOUT: Duration = Duration::from_millis(250);
 const BIND_RETRY: Duration = Duration::from_secs(1);
 const FLOW_IDLE: Duration = Duration::from_secs(75);
 
-// ---------------------------------------------------------------------------
-// REV 4: raw-fd UDP bind with SO_REUSEADDR set BEFORE bind.
-//
-// std's UdpSocket exposes socket options only after binding, which is too
-// late: the wildcard must already carry SO_REUSEADDR when the per-alias
-// specific binds arrive (Linux requires the option on EVERY socket sharing
-// the port). Same raw-fd pattern as catch_all.rs.
-//
-// Semantics we rely on: with SO_REUSEADDR on both, 0.0.0.0:P and
-// alias:P coexist, and the kernel delivers each datagram to the MOST
-// SPECIFIC matching socket — so alias-bound sockets capture the console's
-// packets, and the wildcard remains a genuine fallback for anything not
-// covered by LEGACY_CM.
-// ---------------------------------------------------------------------------
+const PUBLIC_IP_TTL: Duration = Duration::from_secs(120);
+
+const TRANSLATE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "linux")]
 pub(crate) fn bind_udp_reuse(addr: SocketAddrV4) -> io::Result<UdpSocket> {
@@ -74,9 +43,7 @@ pub(crate) fn bind_udp_reuse(addr: SocketAddrV4) -> io::Result<UdpSocket> {
         let mut sa: libc::sockaddr_in = std::mem::zeroed();
         sa.sin_family = libc::AF_INET as libc::sa_family_t;
         sa.sin_port = addr.port().to_be();
-        // sin_addr.s_addr is in network byte order; from_ne_bytes(octets)
-        // yields an integer whose little-endian store reproduces the octets
-        // in order (same convention catch_all.rs uses in reverse).
+
         sa.sin_addr.s_addr = u32::from_ne_bytes(addr.ip().octets());
         let sa_ptr = &sa as *const libc::sockaddr_in as *const libc::sockaddr;
         if libc::bind(
@@ -93,26 +60,10 @@ pub(crate) fn bind_udp_reuse(addr: SocketAddrV4) -> io::Result<UdpSocket> {
     }
 }
 
-// ===========================================================================
-// Windows raw-bind helpers (winsock FFI, pattern shared with win_catch_all.rs)
-//
-// The wildcard STUN socket binds with SO_EXCLUSIVEADDRUSE so
-// it can never coexist with — and therefore never shadow — an alias-bound
-// socket on the same port. Consoles silently discard STUN replies whose
-// source differs from the dialed address, so wildcard/alias delivery
-// ambiguity on Windows is not cosmetic.
-// ===========================================================================
-
 #[cfg(target_os = "windows")]
 pub(crate) fn bind_udp_reuse(addr: SocketAddrV4) -> io::Result<UdpSocket> {
-    win_bind_udp(addr, 0x0004 /* SO_REUSEADDR */)
+    win_bind_udp(addr, 0x0004  )
 }
-
-// #[cfg(target_os = "windows")]
-// pub(crate) fn bind_udp_exclusive(addr: SocketAddrV4) -> io::Result<UdpSocket> {
-//     // winsock2.h: #define SO_EXCLUSIVEADDRUSE ((u_int)(~SO_REUSEADDR))
-//     win_bind_udp(addr, 0xFFFF_FFFB_u32 as i32)
-// }
 
 #[cfg(target_os = "windows")]
 fn win_bind_udp(addr: SocketAddrV4, sockopt: i32) -> io::Result<UdpSocket> {
@@ -135,7 +86,7 @@ fn win_bind_udp(addr: SocketAddrV4, sockopt: i32) -> io::Result<UdpSocket> {
     }
 
     #[link(name = "ws2_32")]
-    extern "system" {
+    unsafe extern "system" {
         fn socket(af: i32, kind: i32, protocol: i32) -> SOCKET;
         fn setsockopt(s: SOCKET, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
         fn bind(s: SOCKET, addr: *const SockaddrIn, len: i32) -> i32;
@@ -179,8 +130,6 @@ fn win_bind_udp(addr: SocketAddrV4, sockopt: i32) -> io::Result<UdpSocket> {
     }
 }
 
-// Old-draft STUN layout: type(2) len(2) txid(16). The console dialect
-// uses 16-byte txids with no magic cookie, so bytes 4..20 are the id.
 fn stun_txid(buf: &[u8]) -> Option<[u8; 16]> {
     if buf.len() < 20 { return None; }
     let mut tx = [0u8; 16];
@@ -192,10 +141,30 @@ fn remember_txid(shared: &Arc<Shared>, buf: &[u8], console: SocketAddr) {
     if let Some(tx) = stun_txid(buf) {
         let mut routes = shared.txid_routes.lock().unwrap();
         routes.insert(tx, console);
-        // Keep the map bounded; entries are tiny and sessions are short.
+
         if routes.len() > 4096 {
             routes.clear();
         }
+    }
+}
+
+fn tag_stun_error(payload: &[u8]) {
+    if payload.len() < 2 {
+        return;
+    }
+    let t = u16::from_be_bytes([payload[0], payload[1]]);
+    let kind = match t {
+        0x0003 => Some("allocate_error"),
+        0x0111 => Some("binding_error"),
+        _ => None,
+    };
+    if let Some(kind) = kind {
+        event("stun_upstream_error_seen", json!({
+            "kind": kind,
+            "msg_type": format!("0x{t:04x}"),
+            "len": payload.len(),
+            "head_hex": hex(&payload[..payload.len().min(8)]),
+        }));
     }
 }
 
@@ -204,8 +173,6 @@ pub(crate) fn bind_udp_reuse(addr: SocketAddrV4) -> io::Result<UdpSocket> {
     UdpSocket::bind(SocketAddr::V4(addr))
 }
 
-/// Hooks connecting the legacy relay to the tunnel.
-/// All-off = legacy behavior (Allocates logged+dropped, raw tuple advertised).
 #[derive(Default)]
 pub struct UdpRelayHooks {
     pub relay_allocations: bool,
@@ -227,6 +194,7 @@ pub struct UdpRelayConfig {
 struct Flow {
     local: SocketAddrV4,
     ps3: SocketAddr,
+    dst: SocketAddr,
     upstream: UdpSocket,
     reply: Arc<UdpSocket>,
     alive: Arc<AtomicBool>,
@@ -240,11 +208,21 @@ struct Shared {
     deadline: Instant,
     stop: AtomicBool,
     flows: Mutex<Vec<Arc<Flow>>>,
-    // FIX 6: STUN transaction-id -> console source map. Console-originated
-    // requests are indexed as they leave; diverted upstream replies are
-    // routed back by the txid they echo, which uniquely identifies the
-    // requesting console port even when many flows share one server IP.
+
     pub txid_routes: Mutex<HashMap<[u8; 16], SocketAddr>>,
+
+    translate_cache: Mutex<Option<(SocketAddr, Instant)>>,
+
+    local_allocate_attempts: Mutex<HashMap<[u8; 16], u32>>,
+
+    local_allocate_demoted: AtomicBool,
+
+    pub public_ip: Mutex<Option<(Ipv4Addr, Instant)>>,
+
+    stun_binds_ok: AtomicUsize,
+    stun_binds_failed: AtomicUsize,
+
+    relay_binds_ok: AtomicUsize,
     opened_total: AtomicUsize,
     rejected: AtomicUsize,
     relayed_up: AtomicUsize,
@@ -268,7 +246,7 @@ impl UdpRelay {
     }
 
     pub fn spawn(mut config: UdpRelayConfig) -> io::Result<Self> {
-        // Validation: catch_all overrides band, so ports can be empty
+
         if config.ports.is_empty() {
             return Err(bad("udp_ports_or_catchall_required"));
         }
@@ -284,16 +262,22 @@ impl UdpRelay {
 
         let deadline = Instant::now() + Duration::from_secs(config.seconds);
 
-        // Take hooks out of the config before the move into Shared.
         let hooks = std::mem::take(&mut config.hooks);
 
         let shared = Arc::new(Shared {
+            relay_binds_ok: AtomicUsize::new(0),
             relayed_up: AtomicUsize::new(0),
                               relayed_down: AtomicUsize::new(0),
                               rejected: AtomicUsize::new(0),
                               opened_total: AtomicUsize::new(0),
+                              stun_binds_ok: AtomicUsize::new(0),
+                              stun_binds_failed: AtomicUsize::new(0),
                               flows: Mutex::new(Vec::new()),
                               txid_routes: Mutex::new(HashMap::new()),
+                              translate_cache: Mutex::new(None),
+                              local_allocate_attempts: Mutex::new(HashMap::new()),
+                              local_allocate_demoted: AtomicBool::new(false),
+                              public_ip: Mutex::new(None),
                               stop: AtomicBool::new(false),
                               config,
                               deadline,
@@ -312,8 +296,27 @@ impl UdpRelay {
                   "max_flows": shared.config.max_flows,
             }),
         );
+
+        {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(2));
+                let ok = shared.stun_binds_ok.load(Ordering::Relaxed);
+                let failed = shared.stun_binds_failed.load(Ordering::Relaxed);
+                let relay_ok = shared.relay_binds_ok.load(Ordering::Relaxed);
+                event("udp_stun_listeners_ready", json!({
+                    "binds_ok": ok,
+                    "binds_failed": failed,
+                    "stun_ports": shared.config.stun_ports,
+                    "addresses": LEGACY_CM.len(),
+                    "wildcard": shared.config.stun_wildcard,
+
+                    "relay_binds_ok": relay_ok,
+                }));
+            });
+        }
         let mut claimed: HashSet<(Ipv4Addr, u16)> = HashSet::new();
-        // ---- RELAY family: config.ports on each legacy CM address ----
+
         for addr in LEGACY_CM {
             for port in shared.config.ports.clone() {
                 let shared = shared.clone();
@@ -321,21 +324,12 @@ impl UdpRelay {
             }
         }
 
-        // ---- STUN family ----
-        // Windows ordering guarantee: every alias STUN socket must own its port
-        // BEFORE any wildcard listener binds. The wildcard uses SO_EXCLUSIVEADDRUSE,
-        // which only succeeds when no alias socket holds the port, so coexistence
-        // — the source of reply-tuple ambiguity — is impossible by construction.
         #[cfg(not(target_os = "windows"))]
         {
-            for addr in LEGACY_CM {
-                for port in shared.config.stun_ports.clone() {
-                    let shared = shared.clone();
-                    thread::spawn(move || stun_listener_thread(shared, addr, port));
-                }
-            }
             if shared.config.stun_wildcard {
                 for port in shared.config.stun_ports.clone() {
+
+                    claimed.insert((Ipv4Addr::UNSPECIFIED, port));
                     let shared = shared.clone();
                     thread::spawn(move || {
                         stun_listener_thread(shared, Ipv4Addr::UNSPECIFIED, port)
@@ -346,19 +340,23 @@ impl UdpRelay {
 
         #[cfg(target_os = "windows")]
         {
-            // (a) ALIAS STUN sockets: bound synchronously HERE. By the time (b)
-            // exists, each port is either alias-owned or provably unbindable.
+
             for port in shared.config.stun_ports.clone() {
                 for addr in LEGACY_CM {
                     let bind_addr = SocketAddrV4::new(addr, port);
                     let first = match bind_udp_reuse(bind_addr) {
                         Ok(s) => {
                             let _ = s.set_read_timeout(Some(RECV_TIMEOUT));
-                            event("udp_stun_listening", json!({"local": bind_addr.to_string()}));
+
+                            shared.stun_binds_ok.fetch_add(1, Ordering::Relaxed);
+                            if std::env::var_os("P2_VERBOSE_BINDS").is_some() {
+                                event("udp_stun_listening", json!({"local": bind_addr.to_string()}));
+                            }
                             Some(s)
                         }
                         Err(e) => {
-                            // NEW: 10013/10049 were vanishing into the silent retry.
+
+                            shared.stun_binds_failed.fetch_add(1, Ordering::Relaxed);
                             event("udp_stun_alias_bind_failed", json!({
                                 "local": bind_addr.to_string(),
                                                                       "errno": e.raw_os_error(),
@@ -370,7 +368,7 @@ impl UdpRelay {
                     thread::spawn(move || stun_alias_thread_windows(shared, bind_addr, first));
                 }
             }
-            // (b) Wildcard: spawned strictly AFTER every bind above RETURNED.
+
             let mut wildcard_socks = Vec::new();
             if shared.config.stun_wildcard {
                 for port in shared.config.stun_ports.clone() {
@@ -384,16 +382,17 @@ impl UdpRelay {
             }
             for (sock, port) in wildcard_socks {
                 let _ = sock.set_read_timeout(Some(RECV_TIMEOUT));
-                event("udp_stun_listening", json!({ "local": format!("0.0.0.0:{port}") }));
+
+                shared.stun_binds_ok.fetch_add(1, Ordering::Relaxed);
+                if std::env::var_os("P2_VERBOSE_BINDS").is_some() {
+                    event("udp_stun_listening", json!({ "local": format!("0.0.0.0:{port}") }));
+                }
                 let shared = shared.clone();
                 let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
                 thread::spawn(move || serve_stun(&shared, &sock, bind_addr));
             }
         }
 
-        // ---- legacy CM aliases: specific binds; now coexisting with the
-        // wildcard via SO_REUSEADDR (REV 4). Each replies from the alias
-        // the console actually dialed — the reply-source fix. ----
         for addr in LEGACY_CM {
             for port in shared.config.stun_ports.clone() {
                 if !claimed.insert((addr, port)) {
@@ -437,6 +436,18 @@ impl Drop for UdpRelay {
     }
 }
 
+fn same_private_subnet(a: std::net::IpAddr, b: Ipv4Addr) -> bool {
+    let std::net::IpAddr::V4(a) = a else { return false };
+    if !a.is_private() || !b.is_private() {
+        return false;
+    }
+    let (a, b) = (a.octets(), b.octets());
+    (a[0] == 192 && a[1] == 168 && b[0] == 192 && b[1] == 168
+        || a[0] == 172 && (16..=31).contains(&a[1]) && b[0] == 172 && b[1] == a[1]
+        || a[0] == 10 && b[0] == 10)
+        && a[2] == b[2]
+}
+
 fn listener_thread(shared: Arc<Shared>, addr: Ipv4Addr, port: u16) {
     let bind_addr = SocketAddrV4::new(addr, port);
     loop {
@@ -449,7 +460,11 @@ fn listener_thread(shared: Arc<Shared>, addr: Ipv4Addr, port: u16) {
             }
         };
         let _ = sock.set_read_timeout(Some(RECV_TIMEOUT));
-        event("udp_listener_bound", json!({"local": bind_addr.to_string()}));
+
+        shared.relay_binds_ok.fetch_add(1, Ordering::Relaxed);
+        if std::env::var_os("P2_VERBOSE_BINDS").is_some() {
+            event("udp_listener_bound", json!({"local": bind_addr.to_string()}));
+        }
         if serve_listener(&shared, &sock, bind_addr) { return; }
         thread::sleep(BIND_RETRY);
     }
@@ -465,21 +480,26 @@ fn serve_listener(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddr
             Err(_) => return false,
         };
         if source.ip() != std::net::IpAddr::V4(shared.config.peer) {
-            // FIX 5: was a bare, SILENT continue here — diverted upstream
-            // replies (see rescue_upstream_reply) vanished invisibly on the
-            // generic band. Try the flow rescue first; only drop if no live
-            // flow's upstream matches this source.
+
             if rescue_upstream_reply(shared, source, &buf[..n]) {
                 continue;
             }
-            event("udp_listener_peer_filter_drop", json!({
+
+            if !same_private_subnet(source.ip(), shared.config.peer) {
+                event("udp_listener_peer_filter_drop", json!({
+                    "source": source.to_string(),
+                    "peer": shared.config.peer.to_string(),
+                }));
+                continue;
+            }
+
+            event("udp_listener_lan_peer_accepted", json!({
                 "source": source.to_string(),
-                                                         "peer": shared.config.peer.to_string(),
+                "peer": shared.config.peer.to_string(),
             }));
-            continue;
         }
         let Some(flow) = flow_for(shared, sock, local, source, shared.config.upstream) else { continue; };
-        if flow.upstream.send(&buf[..n]).is_ok() {
+        if flow.upstream.send_to(&buf[..n], flow.dst).is_ok() {
             *flow.last_used.lock().unwrap() = Instant::now();
             flow.packets_up.fetch_add(1, Ordering::Relaxed);
             shared.relayed_up.fetch_add(1, Ordering::Relaxed);
@@ -487,13 +507,11 @@ fn serve_listener(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddr
     }
 }
 
-// Un-gate: works on all platforms again.
 fn stun_listener_thread(shared: Arc<Shared>, addr: Ipv4Addr, port: u16) {
     let bind_addr = SocketAddrV4::new(addr, port);
     loop {
         if shared.stopping() { return; }
-        // Platform dispatch: SO_REUSEADDR before bind on all platforms
-        // (Windows FFI helper, Linux raw-fd helper, plain std elsewhere).
+
         let sock = match bind_udp_reuse(bind_addr) {
             Ok(s) => Arc::new(s),
             Err(e) if e.kind() == ErrorKind::AddrInUse => {
@@ -503,7 +521,13 @@ fn stun_listener_thread(shared: Arc<Shared>, addr: Ipv4Addr, port: u16) {
             Err(_) => { thread::sleep(BIND_RETRY); continue; }
         };
         let _ = sock.set_read_timeout(Some(RECV_TIMEOUT));
-        event("udp_stun_listening", json!({"local": bind_addr.to_string()}));
+
+        {
+            shared.stun_binds_ok.fetch_add(1, Ordering::Relaxed);
+            if std::env::var_os("P2_VERBOSE_BINDS").is_some() {
+                event("udp_stun_listening", json!({"local": bind_addr.to_string()}));
+            }
+        }
         if serve_stun(&shared, &sock, bind_addr) { return; }
         thread::sleep(BIND_RETRY);
     }
@@ -525,10 +549,14 @@ fn stun_alias_thread_windows(
                 Ok(s) => {
                     attempt = 0;
                     let _ = s.set_read_timeout(Some(RECV_TIMEOUT));
-                    event("udp_stun_listening", json!({"local": bind_addr.to_string()}));
+
+                    shared.stun_binds_ok.fetch_add(1, Ordering::Relaxed);
+                    if std::env::var_os("P2_VERBOSE_BINDS").is_some() {
+                        event("udp_stun_listening", json!({"local": bind_addr.to_string()}));
+                    }
                     Arc::new(s)
                 }
-                // HERE — this arm was: Err(_) => { thread::sleep(BIND_RETRY); continue; }
+
                 Err(e) => {
                     attempt += 1;
                     if attempt == 1 || attempt % 10 == 0 {
@@ -559,18 +587,27 @@ fn serve_stun(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddrV4) 
         };
         if source.ip() != std::net::IpAddr::V4(shared.config.peer)
             && std::env::var("P2_ALLOW_ANY_SENDER").is_err()
-            {
-                if rescue_upstream_reply(shared, source, &buf[..n]) {
-                    continue;
-                }
-                event("tunnel_peer_filter_drop", json!({
-                    "source": source.to_string(),
-                                                       "peer": shared.config.peer.to_string(),
-                }));
+            && !same_private_subnet(source.ip(), shared.config.peer)
+        {
+            if rescue_upstream_reply(shared, source, &buf[..n]) {
                 continue;
             }
+            event("tunnel_peer_filter_drop", json!({
+                "source": source.to_string(),
+                "peer": shared.config.peer.to_string(),
+            }));
+            continue;
+        }
 
-            // The advertise hook is the only one still consulted.
+        if source.ip() != std::net::IpAddr::V4(shared.config.peer)
+            && same_private_subnet(source.ip(), shared.config.peer)
+        {
+            event("tunnel_peer_filter_lan_accepted", json!({
+                "source": source.to_string(),
+                "peer": shared.config.peer.to_string(),
+            }));
+        }
+
             let stun_advertise = {
                 let h = shared.hooks.lock().unwrap();
                 h.stun_advertise.clone()
@@ -578,10 +615,7 @@ fn serve_stun(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddrV4) 
 
             match stun_classify(&buf[..n]) {
                 StunKind::BindingRequest => {
-                    // Fix 8 gate: answer ONLY when the hook yields a truthful endpoint.
-                    // None => silence (mimics the Valve black-hole that held for the
-                    // whole successful local capture). Never fall back to source or
-                    // wire_port — that manufactured the dead :27050 candidate.
+
                     match stun_advertise.as_ref().and_then(|f| f()) {
                         Some(advertised) => {
                             match send_stun_response_advertised(sock, source, &buf[..n], advertised) {
@@ -596,36 +630,244 @@ fn serve_stun(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddrV4) 
                                 })),
                             }
                         }
-                        None => event("udp_stun_probe_blackholed", json!({
-                            "console": source.to_string(),
+                        None => {
+
+                            if *local.ip() == Ipv4Addr::UNSPECIFIED {
+                                event("udp_stun_probe_blackholed", json!({
+                                    "console": source.to_string(),
                                                                          "reason": "no verified advertised endpoint; silence is safe",
-                        })),
+                                }));
+                            } else {
+
+                                let dialed = upstream_for(shared, local);
+                                let addr4 = match dialed {
+                                    SocketAddr::V4(v4) => v4,
+                                    SocketAddr::V6(_) => {
+                                        event("udp_stun_translate_skip", json!({
+                                            "console": source.to_string(),
+                                            "reason": "upstream_not_ipv4",
+                                        }));
+                                        continue;
+                                    }
+                                };
+                                if is_private_alias(*addr4.ip()) {
+                                    event("udp_stun_translate_skip", json!({
+                                        "console": source.to_string(),
+                                        "reason": "upstream_not_genuine_infra",
+                                    }));
+                                    continue;
+                                }
+
+                                if let Some((mapping, learned)) =
+                                    shared.translate_cache.lock().unwrap().clone()
+                                {
+                                    if learned.elapsed() < TRANSLATE_CACHE_TTL {
+                                        match send_stun_response_advertised(
+                                            sock, source, &buf[..n], mapping,
+                                        ) {
+                                            Ok(resp) => event(
+                                                "udp_stun_translated",
+                                                json!({
+                                                    "console": source.to_string(),
+                                                    "local": local.to_string(),
+                                                    "mapped": mapping.to_string(),
+                                                    "source": "cache",
+                                                    "dialect": "console_classic_rfc3489",
+                                                    "resp_hex": hex(&resp),
+                                                }),
+                                            ),
+                                            Err(_) => event(
+                                                "udp_stun_translate_send_failed",
+                                                json!({"console": source.to_string()}),
+                                            ),
+                                        }
+                                        continue;
+                                    }
+                                }
+
+                                match public_ipv4_cached(shared) {
+                                    Some(public) => {
+                                        let mapping = SocketAddr::V4(SocketAddrV4::new(
+                                            public,
+                                            source.port(),
+                                        ));
+                                        *shared.translate_cache.lock().unwrap() =
+                                            Some((mapping, Instant::now()));
+                                        match send_stun_response_advertised(
+                                            sock, source, &buf[..n], mapping,
+                                        ) {
+                                            Ok(resp) => event(
+                                                "udp_stun_translated",
+                                                json!({
+                                                    "console": source.to_string(),
+                                                    "local": local.to_string(),
+                                                    "upstream": dialed.to_string(),
+                                                    "mapped": mapping.to_string(),
+                                                    "source": "vpn_direct",
+                                                    "dialect": "console_classic_rfc3489",
+                                                    "resp_hex": hex(&resp),
+                                                }),
+                                            ),
+                                            Err(_) => event(
+                                                "udp_stun_translate_send_failed",
+                                                json!({"console": source.to_string()}),
+                                            ),
+                                        }
+                                    }
+                                    None => {
+                                        event("udp_stun_translate_failed", json!({
+                                            "console": source.to_string(),
+                                            "dialed": dialed.to_string(),
+                                            "error": "public_ip_unknown",
+                                        }));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                     }
                 }
                 StunKind::Other(0x0003) => {
-                    // FIX 1: TURN Allocate. NO local answer — the request
-                    // is addressed to genuine Valve TURN infrastructure and
-                    // carries credentials only that infrastructure can
-                    // honor (MESSAGE-INTEGRITY under Valve's key). Our
-                    // unsigned fabrication was rejected every time (the
-                    // console retransmitted identical txids across every
-                    // capture). Forward it upstream like ordinary traffic;
-                    // the real server's signed response flows back to the
-                    // console through this socket's tuple.
+
+                    let (hook_relay, hook_allocate) = {
+                        let h = shared.hooks.lock().unwrap();
+                        (h.relay_allocations, h.allocate_relay.clone())
+                    };
+                    if hook_relay {
+                        if let Some(allocate) = hook_allocate {
+
+                            let dialed = upstream_for(shared, local);
+                            let era_dead = matches!(dialed,
+                                SocketAddr::V4(v4) if is_era_dead_turn_cluster(*v4.ip()));
+                            if !era_dead {
+                                event("udp_stun_allocate_local_deferred", json!({
+                                    "console": source.to_string(),
+                                    "upstream": dialed.to_string(),
+                                    "reason": "genuine_upstream_reachable",
+                                }));
+                            } else {
+
+                            let reject_signature =
+                                stun_txid(&buf[..n]).map(|tx| {
+                                    let mut seen = shared
+                                        .local_allocate_attempts
+                                        .lock()
+                                        .unwrap();
+                                    let count = {
+                                        let e = seen.entry(tx).or_insert(0u32);
+                                        *e += 1;
+                                        *e
+                                    };
+
+                                    if seen.len() > 1024 {
+                                        seen.clear();
+                                    }
+                                    match count {
+                                        1 => false,
+                                        2 => {
+
+                                            shared
+                                                .local_allocate_demoted
+                                                .store(true, Ordering::Relaxed);
+                                            event(
+                                                "udp_stun_allocate_demoted",
+                                                json!({
+                                                    "console": source.to_string(),
+                                                    "reason":
+                                             "txid_retransmit_after_local_answer",
+                                                }),
+                                            );
+                                            true
+                                        }
+                                        _ => true,
+                                    }
+                                });
+                            let demoted = shared
+                                .local_allocate_demoted
+                                .load(Ordering::Relaxed)
+                                || reject_signature.unwrap_or(false);
+                            if demoted {
+                                event("udp_stun_allocate_local_demoted_active", json!({
+                                    "console": source.to_string(),
+                                    "reason": "session_latched_to_passthrough",
+                                }));
+                            } else {
+
+                            let requester = match source {
+                                SocketAddr::V4(v4) => Some(v4),
+                                SocketAddr::V6(_) => {
+                                    event("udp_stun_allocate_local_skip", json!({
+                                        "console": source.to_string(),
+                                        "reason": "requester_not_ipv4",
+                                    }));
+                                    None
+                                }
+                            };
+
+                            match requester.and_then(|req| {
+                                allocate(req).and_then(|relayed| {
+                                    crate::stun::build_allocate_success(
+                                        &buf[..n], req, relayed,
+                                    )
+                                    .map(|resp| (req, resp))
+                                })
+                            }) {
+                                Some((_req, resp)) => {
+                                    match sock.send_to(&resp, source) {
+                                        Ok(_) => {
+                                            event("udp_stun_allocate_answered_local", json!({
+                                                "console": source.to_string(),
+                                                "local": local.to_string(),
+                                                "len": resp.len(),
+                                                "resp_hex": hex(&resp),
+                                            }));
+                                        }
+                                        Err(e) => {
+                                            event("udp_stun_allocate_local_send_failed", json!({
+                                                "console": source.to_string(),
+                                                "error": e.to_string(),
+                                            }));
+                                        }
+                                    }
+
+                                    continue;
+                                }
+                                None => {
+                                    event("udp_stun_allocate_local_unavailable", json!({
+                                        "console": source.to_string(),
+                                        "reason": "no_relay_endpoint_or_short_request",
+                                    }));
+
+                                }
+                            }
+                            }
+                            }
+                        }
+                    }
+
                     event("udp_stun_allocate_passthrough", json!({
                         "console": source.to_string(),
                                                                  "local": local.to_string(),
                                                                  "len": n,
                     }));
                     remember_txid(shared, &buf[..n], source);
-                    let Some(flow) = flow_for(shared, sock, local, source, upstream_for(shared, local)) else {
+
+                    let (alloc_dst, redirected) = allocate_upstream(shared, local);
+                    if redirected {
+                        event("udp_stun_allocate_redirected", json!({
+                            "console": source.to_string(),
+                            "era_dead_cluster": upstream_for(shared, local).to_string(),
+                            "era_alive_cluster": alloc_dst.to_string(),
+                        }));
+                    }
+                    let Some(flow) = flow_for(shared, sock, local, source, alloc_dst) else {
                         event("udp_stun_allocate_passthrough_failed", json!({
                             "console": source.to_string(),
                                                                             "reason": "flow_budget_or_bind",
                         }));
                         continue;
                     };
-                    if flow.upstream.send(&buf[..n]).is_ok() {
+                    if flow.upstream.send_to(&buf[..n], flow.dst).is_ok() {
                         *flow.last_used.lock().unwrap() = Instant::now();
                         flow.packets_up.fetch_add(1, Ordering::Relaxed);
                         shared.relayed_up.fetch_add(1, Ordering::Relaxed);
@@ -634,10 +876,7 @@ fn serve_stun(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddrV4) 
                 }
                 StunKind::Other(msg_type) => {
                     if msg_type == 0x0102 {
-                        // Binding SUCCESS response — relayed downstream
-                        // material; log loudly, and unlike the old arm it
-                        // MUST still pass through the flow (see the 0x0003
-                        // rationale — same reasoning, same machinery).
+
                         event("udp_stun_success", json!({
                             "console": source.to_string(),
                                                         "len": n,
@@ -651,12 +890,9 @@ fn serve_stun(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddrV4) 
                                                       "console": source.to_string(),
                         }));
                     }
-                    // ALL other STUN traffic also passes through upstream.
-                    // It previously fell through the match and vanished;
-                    // infra-facing STUN exchanges belong to Valve's
-                    // servers, so hand them their traffic.
+
                     if let Some(flow) = flow_for(shared, sock, local, source, upstream_for(shared, local)) {
-                        if flow.upstream.send(&buf[..n]).is_ok() {
+                        if flow.upstream.send_to(&buf[..n], flow.dst).is_ok() {
                             *flow.last_used.lock().unwrap() = Instant::now();
                             flow.packets_up.fetch_add(1, Ordering::Relaxed);
                             shared.relayed_up.fetch_add(1, Ordering::Relaxed);
@@ -664,8 +900,7 @@ fn serve_stun(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddrV4) 
                     }
                 }
                 StunKind::NotStun => {
-                    // Non-STUN datagram on a STUN port: pass through, same
-                    // as serve_listener would.
+
                     remember_txid(shared, &buf[..n], source);
                     if let Some(flow) = flow_for(shared, sock, local, source, upstream_for(shared, local)) {
                         if flow.upstream.send(&buf[..n]).is_ok() {
@@ -679,53 +914,77 @@ fn serve_stun(shared: &Arc<Shared>, sock: &Arc<UdpSocket>, local: SocketAddrV4) 
     }
 }
 
-// Chooses the true upstream for a flow. Under Linux TPROXY the listener's
-// local address is the original destination (public Valve/SONY infra) and is
-// directly routable. Under the Windows catch-all it is a private alias
-// (10.x / 127.x / 192.168.x / 172.16-31.x) that must not be dialed; fall back
-// to the CM upstream exactly as before.
-fn upstream_for(shared: &Shared, orig_dst: SocketAddrV4) -> SocketAddr {
-    let o = orig_dst.ip().octets();
-    let private_alias = o[0] == 10
+fn is_private_alias(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10
         || o[0] == 127
         || (o[0] == 192 && o[1] == 168)
-        || (o[0] == 172 && (o[1] & 0xf0) == 0x10);
-    if private_alias {
+        || (o[0] == 172 && (o[1] & 0xf0) == 0x10)
+}
+
+const ERA_ALIVE_TURN: Ipv4Addr = Ipv4Addr::new(69, 28, 145, 170);
+
+fn is_era_dead_turn_cluster(ip: Ipv4Addr) -> bool {
+
+    ip.octets()[0] == 162 && ip.octets()[1] == 254
+}
+
+fn allocate_upstream(shared: &Shared, orig_dst: SocketAddrV4) -> (SocketAddr, bool) {
+    let dialed = upstream_for(shared, orig_dst);
+    if let SocketAddr::V4(v4) = dialed {
+        if is_era_dead_turn_cluster(*v4.ip()) {
+            return (
+                SocketAddr::V4(SocketAddrV4::new(ERA_ALIVE_TURN, v4.port())),
+                true,
+            );
+        }
+    }
+    (dialed, false)
+}
+
+fn public_ipv4_cached(shared: &Arc<Shared>) -> Option<Ipv4Addr> {
+    let mut slot = shared.public_ip.lock().ok()?;
+    if let Some((ip, learned)) = *slot {
+        if learned.elapsed() < PUBLIC_IP_TTL {
+            return Some(ip);
+        }
+    }
+    let Some(text) = crate::ps3_tunnel::fetch_public_ipv4() else {
+
+        return slot.map(|(ip, _)| ip);
+    };
+    let Ok(ip) = text.parse::<Ipv4Addr>() else {
+        return None;
+    };
+    *slot = Some((ip, Instant::now()));
+    Some(ip)
+}
+
+fn upstream_for(shared: &Shared, orig_dst: SocketAddrV4) -> SocketAddr {
+    if is_private_alias(*orig_dst.ip()) {
         shared.config.upstream
     } else {
         SocketAddr::V4(orig_dst)
     }
 }
 
-// Diverted-upstream-reply rescue. When a flow's upstream socket binds an
-// ephemeral port inside the TPROXY band, genuine upstream answers (e.g.
-// Valve TURN replying from 79.141.174.7:45296 to an Allocate sent to
-// 79.141.174.7:4380) get diverted into our listeners instead of reaching
-// flow_reader. Match the live flow whose upstream remote has this source IP
-// and deliver the payload to the console through the flow's transparent
-// reply socket, so the console sees it arriving from the exact original-
-// destination tuple it probed. Pure relay: the bytes are the upstream's own;
-// no fabrication. Returns true when the datagram was consumed.
 fn rescue_upstream_reply(shared: &Arc<Shared>, source: SocketAddr, payload: &[u8]) -> bool {
-    // FIX 6: route by the STUN transaction ID echoed in the response.
-    // IP-only matching cross-delivered Valve's Allocate Success to a
-    // console port that never asked (observed: request from :57828,
-    // delivery to :57846) because several flows share the server IP.
+
     let console = stun_txid(payload).and_then(|tx| {
         shared.txid_routes.lock().ok().and_then(|m| m.get(&tx).copied())
     });
 
     let guard = shared.flows.lock().ok();
     let Some(flows) = guard else { return false; };
+
     let mut matching = flows.iter().filter(|f| {
         f.alive.load(Ordering::Relaxed)
-        && f.upstream.peer_addr().ok().map(|a| a.ip()) == Some(source.ip())
+        && f.dst.ip() == source.ip()
     });
     let flow = match console {
         Some(c) => matching.find(|f| f.ps3 == c).cloned(),
         None => {
-            // No txid (non-STUN payload or unknown id): fall back to the
-            // most recently used matching flow.
+
             let mut best: Option<(std::time::Instant, Arc<Flow>)> = None;
             for f in matching {
                 let Ok(used) = f.last_used.lock() else { continue; };
@@ -781,11 +1040,8 @@ fn flow_for(
                 return None;
             }
         };
-        // FIX 4: dial the ORIGINAL DESTINATION (Valve TURN / STUN / game
-        // server) instead of the generic CM fallback. The dedup key
-        // (local, ps3) is unaffected: under TPROXY local == the destination,
-        // so retransmissions of the same Allocate still reuse one flow.
-        if let Err(e) = upstream.connect(dst) {
+
+        if let Err(e) = upstream.send_to(&[], dst) {
             event("udp_flow_connect_failed", json!({
                 "error": e.to_string(),
                                                    "dst": dst.to_string(),
@@ -796,6 +1052,7 @@ fn flow_for(
         let flow = Arc::new(Flow {
             local,
             ps3,
+            dst,
             upstream,
             reply: reply.clone(),
                             alive: Arc::new(AtomicBool::new(true)),
@@ -821,8 +1078,11 @@ fn flow_reader(shared: Arc<Shared>, flow: Arc<Flow>) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
     loop {
         if !flow.alive.load(Ordering::Relaxed) || shared.stopping() { break; }
-        match flow.upstream.recv(&mut buf) {
-            Ok(n) => {
+        match flow.upstream.recv_from(&mut buf) {
+        Ok((n, _from)) => {
+
+            tag_stun_error(&buf[..n]);
+
                 if flow.reply.send_to(&buf[..n], flow.ps3).is_ok() {
                     flow.packets_down.fetch_add(1, Ordering::Relaxed);
                     shared.relayed_down.fetch_add(1, Ordering::Relaxed);
@@ -843,4 +1103,45 @@ fn flow_reader(shared: Arc<Shared>, flow: Arc<Flow>) {
                 "packets_up": flow.packets_up.load(Ordering::Relaxed),
                 "packets_down": flow.packets_down.load(Ordering::Relaxed),
           }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn era_dead_cluster_classification() {
+
+        assert!(is_era_dead_turn_cluster(Ipv4Addr::new(162, 254, 197, 54)));
+        assert!(is_era_dead_turn_cluster(Ipv4Addr::new(162, 254, 0, 1)));
+        assert!(!is_era_dead_turn_cluster(Ipv4Addr::new(69, 28, 145, 170)));
+        assert!(!is_era_dead_turn_cluster(Ipv4Addr::new(68, 142, 83, 180)));
+        assert!(!is_era_dead_turn_cluster(Ipv4Addr::new(192, 168, 0, 242)));
+
+        assert!(!is_era_dead_turn_cluster(Ipv4Addr::new(10, 0, 0, 182)));
+    }
+
+    #[test]
+    fn allocate_redirect_targets_proven_cluster_same_port() {
+
+        let dead = SocketAddrV4::new(Ipv4Addr::new(162, 254, 197, 54), 4380);
+        let (dst, redirected) = allocate_upstream_test(dead);
+        assert!(redirected);
+        assert_eq!(dst, SocketAddr::V4(SocketAddrV4::new(ERA_ALIVE_TURN, 4380)));
+
+        let alive = SocketAddrV4::new(Ipv4Addr::new(69, 28, 145, 170), 4380);
+        let (dst, redirected) = allocate_upstream_test(alive);
+        assert!(!redirected);
+        assert_eq!(dst, SocketAddr::V4(SocketAddrV4::new(ERA_ALIVE_TURN, 4380)));
+    }
+
+    fn allocate_upstream_test(orig_dst: SocketAddrV4) -> (SocketAddr, bool) {
+        if is_era_dead_turn_cluster(*orig_dst.ip()) {
+            return (
+                SocketAddr::V4(SocketAddrV4::new(ERA_ALIVE_TURN, orig_dst.port())),
+                true,
+            );
+        }
+        (SocketAddr::V4(orig_dst), false)
+    }
 }

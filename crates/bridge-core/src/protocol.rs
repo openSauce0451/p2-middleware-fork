@@ -1,4 +1,3 @@
-//! Bounded wire codec. Unknown fields retain their original bytes.
 use crate::bad;
 use flate2::read::GzDecoder;
 use std::io::{self, Read};
@@ -109,9 +108,7 @@ pub fn fixed64(n: u32, v: u64, b: &mut Vec<u8>) {
     b.extend(v.to_le_bytes());
 }
 pub fn fixed32(n: u32, v: u64, b: &mut Vec<u8>) {
-    // Tag = field<<3 | wire_type (5, 32-bit). The previous `0x20 | n` wrote
-    // field-4/wire-1 tags — a syntactically invalid body that made the CM
-    // silently drop our 5514 logon (field-test: 20 s total silence).
+
     put_varint(((n as u64) << 3) | 5, b);
     b.extend_from_slice(&(v as u32).to_le_bytes());
 }
@@ -167,7 +164,7 @@ pub fn identity(b: &[u8], steamid: u64, session: u32) -> io::Result<Vec<u8>> {
         vi(2, session as i32 as i64 as u64, &mut h);
         Ok(message(id, &h, p))
     } else {
-        // Extended Steam header: size=36, version=2, canary at 23, SteamID at 24, session at 32.
+
         if b.len() < 36 || b[4] != 36 || b[5..7] != [2, 0] || b[23] != 239 {
             return Err(bad("unsupported_legacy_header"));
         }

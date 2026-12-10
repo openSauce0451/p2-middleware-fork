@@ -1,33 +1,21 @@
-//! Shared STUN responder: RFC 5389 + legacy RFC 3489 Binding Requests.
-//!
-//! Hoisted verbatim from ps3_tunnel.rs so both the gameplay tunnel's
-//! probe responders and the legacy-CM UDP relay answer the console's
-//! NAT-discovery probes locally. Reply fidelity rule (unchanged): the
-//! response is always sent FROM the socket the request arrived on, so
-//! the console sees an endpoint answering from the exact tuple it dialed.
-
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 use std::io;
-/// Classification result for a datagram.
+use std::net::Ipv4Addr;
+
 pub enum StunKind {
     BindingRequest,
-    /// A well-formed STUN message of some other type (e.g. 0x0003 Allocate).
+
     Other(u16),
     NotStun,
 }
 
-/// Attribute types used in allocate responses.
 pub const ATTR_MAPPED: u16 = 0x0001;
 pub const ATTR_XOR_MAPPED: u16 = 0x0020;
 pub const ATTR_RELAYED: u16 = 0x0016;
 pub const ATTR_LIFETIME: u16 = 0x000D;
 
-/// RFC 5389 magic cookie.
 pub const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
-/// Locate a STUN attribute: returns (offset of attribute header, total
-/// length including the 4-byte header). Attributes start at byte 20 and
-/// are padded to 4-byte boundaries.
 pub(crate) fn stun_attr(data: &[u8], want: u16) -> Option<(usize, usize)> {
     if data.len() < 20 { return None; }
     let mut off = 20;
@@ -45,38 +33,35 @@ fn push_attr(m: &mut Vec<u8>, ty: u16, val: &[u8]) {
     m.extend_from_slice(&ty.to_be_bytes());
     m.extend_from_slice(&(val.len() as u16).to_be_bytes());
     m.extend_from_slice(val);
-    while m.len() % 4 != 0 { m.push(0); } // 32-bit alignment padding
+    while m.len() % 4 != 0 { m.push(0); }
 }
 
-/// Lowercase hex, no separators — compact for log events.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn plain_addr(addr: &SocketAddrV4) -> [u8; 8] {
     let mut out = [0u8; 8];
-    out[1] = 0x01;                                     // family: IPv4
-    out[2..4].copy_from_slice(&addr.port().to_be_bytes()); // NO xor
-    out[4..8].copy_from_slice(&addr.ip().octets());        // NO xor
+    out[1] = 0x01;
+    out[2..4].copy_from_slice(&addr.port().to_be_bytes());
+    out[4..8].copy_from_slice(&addr.ip().octets());
     out
 }
 
-/// Scan a STUN request's attribute area for `want` and return its raw value.
-/// Walks the 2+2 TLV headers; bails on a truncated attribute (malformed).
 fn find_attr<'a>(req: &'a [u8], want: u16) -> Option<&'a [u8]> {
-    let mut i = 20usize; // past type/len/txid header
+    let mut i = 20usize;
     while i + 4 <= req.len() {
         let ty = u16::from_be_bytes([req[i], req[i + 1]]);
         let alen = u16::from_be_bytes([req[i + 2], req[i + 3]]) as usize;
         let v0 = i + 4;
         if alen > req.len().saturating_sub(v0) {
-            return None; // truncated attribute — treat request as malformed
+            return None;
         }
         if ty == want {
             return Some(&req[v0..v0 + alen]);
         }
-        i = v0 + alen; // RFC 3489: no 4-byte padding requirement; both
-        // observed usernames (16/32 B) are aligned anyway
+        i = v0 + alen;
+
     }
     None
 }
@@ -90,37 +75,25 @@ pub fn build_allocate_success(
     let mut txid = [0u8; 16];
     txid.copy_from_slice(&req[4..20]);
 
-    // Fix 1: echo the request's USERNAME (0x0006) — the credential-bearing
-    // counterpart to the request that carried one. Binding responses (no
-    // credential in the request) are accepted today; the Allocate (with one)
-    // is rejected. This echoes exactly what the console sent, byte for byte.
     let username = find_attr(req, 0x0006);
 
     let mut m = Vec::with_capacity(96);
     m.extend_from_slice(&0x0103u16.to_be_bytes());
     m.extend_from_slice(&[0, 0]);
     m.extend_from_slice(&txid);
-    push_attr(&mut m, 0x0012, &plain_addr(&relayed));   // RELAYED-ADDRESS, plain
-    push_attr(&mut m, 0x0001, &plain_addr(&mapped));    // MAPPED-ADDRESS, plain
-    push_attr(&mut m, 0x000D, &3600u32.to_be_bytes());  // LIFETIME
+    push_attr(&mut m, 0x0012, &plain_addr(&relayed));
+    push_attr(&mut m, 0x0001, &plain_addr(&mapped));
+    push_attr(&mut m, 0x000D, &3600u32.to_be_bytes());
     if let Some(user) = username {
-        push_attr(&mut m, 0x0006, user);                // USERNAME echo
+        push_attr(&mut m, 0x0006, user);
     }
-    push_attr(&mut m, 0x000F, &[0x72, 0xc6, 0x4b, 0xc6]); // Steam marker
+    push_attr(&mut m, 0x000F, &[0x72, 0xc6, 0x4b, 0xc6]);
 
     let len = (m.len() - 20) as u16;
     m[2..4].copy_from_slice(&len.to_be_bytes());
     Some(m)
 }
 
-/// Classify a datagram: BindingRequest / Other(type) / NotStun.
-///
-/// STRICT FRAMING (deliberate): a datagram qualifies only if
-///   * length >= 20, and the declared header length matches exactly
-///     (20 + msg_len == datagram len) — game traffic can't false-positive;
-///   * the top two bits of the message type are zero;
-///   * the type is anything in the STUN method space (0x0001 Binding
-///     Request is answered; other types are surfaced as Other for logging).
 pub fn stun_classify(buf: &[u8]) -> StunKind {
     if buf.len() < 20 {
         return StunKind::NotStun;
@@ -128,26 +101,66 @@ pub fn stun_classify(buf: &[u8]) -> StunKind {
     let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
     let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
 
-    // Top two bits must be zero (method/class encoding space).
     if msg_type & 0xC000 != 0 {
         return StunKind::NotStun;
     }
-    // Declared length must match the datagram exactly.
+
     if 20 + msg_len != buf.len() {
         return StunKind::NotStun;
     }
     if msg_type == 0x0001 {
         StunKind::BindingRequest
     } else {
-        // Valid STUN framing, different type (Allocate, Send Indication, ...)
+
         StunKind::Other(msg_type)
     }
 }
 
-/// Reflect the Binding Request back to `from` on `socket`, advertising
-/// `advertise` as the mapped address. This is the ONLY entry point the
-/// tunnel workers call; it owns the socket + destination that the
-/// builder deliberately doesn't.
+pub fn build_modern_binding_request() -> (Vec<u8>, [u8; 12]) {
+    let mut txid = [0u8; 12];
+    for b in txid.iter_mut() {
+
+        *b ^= (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u8)
+            .unwrap_or(0))
+            ^ (*b as u8);
+    }
+    let mut req = Vec::with_capacity(20);
+    req.extend_from_slice(&0x0001u16.to_be_bytes());
+    req.extend_from_slice(&0u16.to_be_bytes());
+    req.extend_from_slice(&STUN_MAGIC_COOKIE);
+    req.extend_from_slice(&txid);
+    (req, txid)
+}
+
+pub fn parse_modern_binding_success(payload: &[u8]) -> Option<SocketAddr> {
+    if payload.len() < 20 || payload[0..2] != 0x0101u16.to_be_bytes() {
+        return None;
+    }
+    if payload[4..8] != STUN_MAGIC_COOKIE {
+        return None;
+    }
+    let (off, alen) = stun_attr(payload, ATTR_XOR_MAPPED)?;
+    if alen < 8 {
+        return None;
+    }
+
+    if payload[off + 5] != 0x01 {
+        return None;
+    }
+    let xport = u16::from_be_bytes([payload[off + 6], payload[off + 7]]);
+    let port = xport ^ 0x2112;
+    let mut ip = [0u8; 4];
+    for i in 0..4 {
+        ip[i] = payload[off + 8 + i] ^ STUN_MAGIC_COOKIE[i];
+    }
+    Some(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::from(ip),
+        port,
+    )))
+}
+
 pub fn send_stun_response_advertised(
     socket: &UdpSocket,
     from: SocketAddr,
@@ -159,9 +172,6 @@ pub fn send_stun_response_advertised(
     Ok(resp)
 }
 
-/// Build a Binding Success Response (0x0101) advertising `advertise`.
-/// Pure builder: no socket, no destination, no signing — the
-/// middleware answers with plain reflection only.
 fn build_stun_response(
     req: &[u8],
     advertise: SocketAddr,
@@ -175,7 +185,7 @@ fn build_stun_response(
         resp.extend_from_slice(&STUN_MAGIC_COOKIE);
         resp.extend_from_slice(&req[4..20]);
     } else {
-        resp.extend_from_slice(&req[4..20]);   // classic 16-byte txid
+        resp.extend_from_slice(&req[4..20]);
     }
 
     let (attr_type, xor): (u16, bool) = if rfc5389 {
@@ -204,5 +214,5 @@ fn build_stun_response(
     let attr_bytes = resp.len() - 20;
     resp[2] = (attr_bytes >> 8) as u8;
     resp[3] = attr_bytes as u8;
-    Ok(resp)   // never signed by the middleware
+    Ok(resp)
 }

@@ -1,14 +1,3 @@
-// Mechanics only: bind a transparent UDP socket, recvmsg with per-packet
-// IP_ORIGDSTADDR recovery, hand (orig_dst, src, payload) to the caller.
-// No policy, no STUN, no table — those live in ps3_tunnel.rs so the event
-// vocabulary and reply routing stay in one place.
-
-//! Linux TPROXY catch-all socket for the dynamic alias-port acquisition
-//! (Option B). Receives datagrams that the mangle chain diverted because no
-//! kernel socket was bound to their destination tuple, and reports the
-//! ORIGINAL destination per packet via the IP_ORIGDSTADDR ancillary message
-//! (the same technique Squid uses for transparent interception).
-
 use crate::gateway::event;
 use serde_json::json;
 use std::io::{self, ErrorKind};
@@ -17,13 +6,10 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-// Stable uapi values; declared here so we don't fight libc version drift.
 const SOL_IP: libc::c_int = 0;
 const IP_TRANSPARENT: libc::c_int = 19;
 const IP_RECVORIGDSTADDR: libc::c_int = 20;
 
-/// One diverted datagram with its pre-divert destination recovered from
-/// the IP_ORIGDSTADDR ancillary message.
 pub struct Diverted {
     pub orig: SocketAddrV4,
     pub src: SocketAddrV4,
@@ -35,9 +21,7 @@ pub struct TproxySocket {
 }
 
 impl TproxySocket {
-    /// Bind a transparent wildcard socket on `port`. IP_TRANSPARENT is
-    /// required for TPROXY delivery; the wildcard bind never conflicts
-    /// with alias sockets, which bind specific addresses.
+
     pub fn bind(port: u16) -> io::Result<Self> {
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
@@ -47,20 +31,18 @@ impl TproxySocket {
         let ptr = &one as *const libc::c_int as *const libc::c_void;
         let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
 
-        // Fail loudly if TPROXY support is missing (module/config varies).
         if unsafe { libc::setsockopt(fd, SOL_IP, IP_TRANSPARENT, ptr, len) } < 0 {
             let e = io::Error::last_os_error();
             unsafe { libc::close(fd) };
             return Err(e);
         }
-        // Ask the kernel to attach the pre-divert destination per packet.
+
         if unsafe { libc::setsockopt(fd, SOL_IP, IP_RECVORIGDSTADDR, ptr, len) } < 0 {
             let e = io::Error::last_os_error();
             unsafe { libc::close(fd) };
             return Err(e);
         }
-        // 250 ms receive timeout so the serve loop can poll the stop flag
-        // (same model as RECV_TIMEOUT in udp_relay.rs / POLL in ps3_tunnel.rs).
+
         let tv = libc::timeval {
             tv_sec: 0,
             tv_usec: 250_000,
@@ -76,7 +58,7 @@ impl TproxySocket {
         let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         sa.sin_family = libc::AF_INET as libc::sa_family_t;
         sa.sin_port = port.to_be();
-        sa.sin_addr.s_addr = libc::INADDR_ANY; // 0.0.0.0 — FIX: struct field
+        sa.sin_addr.s_addr = libc::INADDR_ANY;
         let sa_ptr = &sa as *const libc::sockaddr_in as *const libc::sockaddr;
         if unsafe {
             libc::bind(fd, sa_ptr, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
@@ -89,14 +71,6 @@ impl TproxySocket {
         Ok(Self { fd })
     }
 
-    /// Receive one diverted datagram with per-packet original destination.
-    ///
-    /// FIX vs the earlier draft: msg_name points at a REAL sockaddr_in
-    /// buffer. With msg_name = NULL the kernel discards the source address
-    /// and the old code dereferenced NULL — crash on the first packet.
-    /// Ok(None) = timed out (caller polls stop and retries) or a diverted
-    /// packet without the ORIGDSTADDR cmsg (config/kernel mismatch; drop
-    /// rather than guess — must never happen after bind() checks).
     pub fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<Diverted>> {
         let mut src_sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
 
@@ -105,8 +79,6 @@ impl TproxySocket {
             iov_len: buf.len(),
         };
 
-        // Fixed control buffer: plenty for one sockaddr_in cmsg
-        // (CMSG_SPACE(sizeof(sockaddr_in)) is ~28 bytes on x86-64).
         let mut control = [0u8; 128];
 
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -126,7 +98,6 @@ impl TproxySocket {
             };
         }
 
-        // Recover the original (pre-divert) destination from the cmsg.
         let mut orig: Option<SocketAddrV4> = None;
         let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
         let sa_size = std::mem::size_of::<libc::sockaddr_in>();
@@ -167,9 +138,6 @@ impl Drop for TproxySocket {
     }
 }
 
-/// Policy loop: run until `stop`, calling `on_packet` for every diverted
-/// datagram. Pure glue — all decisions (source validation, port
-/// acquisition, STUN, forwarding) live in ps3_tunnel::handle_dynamic.
 pub fn serve_until<F>(port: u16, stop: Arc<AtomicBool>, mut on_packet: F) -> io::Result<()>
 where
 F: FnMut(SocketAddrV4, SocketAddrV4, &[u8]),

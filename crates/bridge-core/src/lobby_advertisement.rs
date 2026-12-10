@@ -1,13 +1,3 @@
-//! Opt-in room advertisement translation, never inbound data or member metadata.
-//! Schema: Protobufs 6c35e1ad6b5401e4f95cd0923e8145a23613516c (MMS).
-//! Legacy framing: SteamKit 2049844fdf746420c9f31a9575d4b75c40a5d575 KeyValue.cs.
-//!
-//! Steam's MMS server mirrors lobby metadata in BOTH the legacy binary-KV blob
-//! (field 8) and protobuf pair records (field 12) inside a single server->client
-//! CMsgClientMMLobbyData (emsg 6612) broadcast. `metadata()` reconciles the two
-//! encodings when they agree; genuine conflicts remain hard errors. Byte-level
-//! rewriting stays strict: a dual-format message is never rewritten, because
-//! patching one encoding would desynchronize the surviving mirror.
 use crate::{bad, protocol as p};
 use serde_json::{json, Value};
 use std::{borrow::Cow, io, ops::Range};
@@ -80,13 +70,10 @@ struct Metadata<'a> {
     source: &'static str,
     entries: Vec<Entry<'a>>,
     legacy: Option<&'a [u8]>,
-    /// Number of protobuf pair fields mirroring the legacy KV blob
-    /// (server->client lobby broadcasts carry both formats). None when the
-    /// message is not dual-format.
+
     mirrored_pairs: Option<usize>,
 }
-/// One validated protobuf pair record (field 1 key, optional field 2 value),
-/// remembering its position among the message's protobuf fields.
+
 struct Pair<'a> {
     key: &'a [u8],
     value: Option<&'a [u8]>,
@@ -108,8 +95,7 @@ fn cstring<'a>(data: &'a [u8], at: &mut usize) -> io::Result<&'a [u8]> {
     std::str::from_utf8(value).map_err(|_| bad("kv_utf8"))?;
     Ok(value)
 }
-// Validate all nested data, but only root children are lobby metadata. Never
-// interpret a similarly named key in a nested arbitrary object as room metadata.
+
 fn kv_children<'a>(
     data: &'a [u8],
     at: &mut usize,
@@ -157,8 +143,7 @@ fn kv_children<'a>(
         }
     }
 }
-// Shared pair-record validation for the protobuf_pairs source and for the
-// mirror reconciliation path, so both branches enforce identical limits.
+
 fn pair_records<'a>(pairs: &[(usize, &p::Field<'a>)]) -> io::Result<Vec<Pair<'a>>> {
     if pairs.len() > ENTRIES {
         return Err(bad("metadata_entries"));
@@ -182,12 +167,7 @@ fn pair_records<'a>(pairs: &[(usize, &p::Field<'a>)]) -> io::Result<Vec<Pair<'a>
     }
     Ok(records)
 }
-// Dual-format reconciliation: every pair record must correspond to a legacy
-// KV entry with a matching key (ASCII case-insensitively, like the duplicate
-// check) and an identical value. Keys are unique at this point (the duplicate
-// check below would fail a message otherwise), so a linear find is sufficient.
-// An omitted pair value denotes an empty string; non-string KV kinds have no
-// value and match only an omitted pair value.
+
 fn reconcile_mirror(entries: &[Entry<'_>], records: &[Pair<'_>]) -> io::Result<()> {
     if entries.len() != records.len() {
         return Err(bad("metadata_dual_format"));
@@ -223,16 +203,14 @@ fn metadata<'a>(f: &[p::Field<'a>], legacy_n: u32, pairs_n: u32) -> io::Result<M
         let mut at = 1;
         cstring(data, &mut at)?;
         kv_children(data, &mut at, 1, &mut 0, &mut entries)?;
-        // SteamKit binary serialization closes the root and the outer stream.
+
         if !matches!(data.get(at), Some(8 | 11)) || at + 1 != data.len() {
             return Err(bad("kv_terminator"));
         }
         if pairs.is_empty() {
             mirrored_pairs = None;
         } else {
-            // Steam's MMS mirrors the same metadata in both encodings inside a
-            // single server->client lobby broadcast. Decode against the KV
-            // blob; the mirror is accepted only when it agrees exactly.
+
             let records = pair_records(&pairs)?;
             reconcile_mirror(&entries, &records)?;
             mirrored_pairs = Some(records.len());
@@ -349,7 +327,7 @@ fn rewrite(message: &[u8]) -> io::Result<(Option<Vec<u8>>, &'static str, &'stati
     if number(&f, 1)? != Some(620) {
         return Ok((None, "other_or_missing_app", "absent"));
     }
-    // Validate all known singular request fields before changing any byte.
+
     let numeric: &[u32] = if id == 6601 {
         &[2, 3, 4, 5, 6]
     } else {
@@ -372,8 +350,7 @@ fn rewrite(message: &[u8]) -> io::Result<(Option<Vec<u8>>, &'static str, &'stati
     }
     let pairs = if id == 6601 { 11 } else { 9 };
     let meta = metadata(&f, 7, pairs)?;
-    // Patching one encoding of a dual-format message would leave the mirror
-    // contradicting it, so dual-format input is never rewritten.
+
     if meta.mirrored_pairs.is_some() {
         return Err(bad("metadata_dual_format"));
     }
@@ -418,8 +395,6 @@ fn rewrite(message: &[u8]) -> io::Result<(Option<Vec<u8>>, &'static str, &'stati
     Ok((Some(p::message(id, header, &out)), "rewritten", meta.source))
 }
 
-/// Call only for client -> Steam traffic. Default and unsupported input are exact
-/// passthrough. Audit contains fixed categories, never unknown metadata or IDs.
 pub fn adapt(message: &[u8], policy: AdvertisePlatform) -> (Cow<'_, [u8]>, Option<Value>) {
     let id = p::id(message).ok();
     if policy == AdvertisePlatform::Preserve || !matches!(id, Some(6601 | 6609)) {
@@ -439,8 +414,6 @@ pub fn adapt(message: &[u8], policy: AdvertisePlatform) -> (Cow<'_, [u8]>, Optio
 mod tests {
     use super::*;
 
-    // Rebuild a legacy binary-KV blob: root, empty root name, `01 key 00 value 00`
-    // string children, then the root and stream closers.
     fn kv_blob(pairs: &[(&str, &str)]) -> Vec<u8> {
         let mut out = vec![0u8, 0u8];
         for (k, v) in pairs {
@@ -453,7 +426,7 @@ mod tests {
         out.extend_from_slice(&[8u8, 8]);
         out
     }
-    // Rebuild the mirrored protobuf pair records (message field 12).
+
     fn pair_records_bytes(pairs: &[(&str, &str)]) -> Vec<u8> {
         let mut out = Vec::new();
         for (k, v) in pairs {
@@ -467,10 +440,10 @@ mod tests {
     fn lobby_6612(kv: &[u8], mirror: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         p::vi(1, 620, &mut body);
-        p::vi(3, 1, &mut body); // num_members
-        p::vi(4, 2, &mut body); // max_members
-        p::vi(5, 0, &mut body); // lobby_type: private
-        p::vi(6, 3, &mut body); // flags
+        p::vi(3, 1, &mut body);
+        p::vi(4, 2, &mut body);
+        p::vi(5, 0, &mut body);
+        p::vi(6, 3, &mut body);
         p::bin(8, kv, &mut body);
         body.extend_from_slice(mirror);
         p::message(6612, &[], &body)
@@ -504,7 +477,7 @@ mod tests {
     #[test]
     fn dual_format_rejected_when_mirror_conflicts() {
         let mut conflicted = Vec::from(META);
-        conflicted[1].1 = "3"; // differs from the KV blob
+        conflicted[1].1 = "3";
         let message = lobby_6612(&kv_blob(META), &pair_records_bytes(&conflicted));
         let summary = summarize(&message).expect("6612 is summarized");
         assert_eq!(summary["status"], "unavailable");
