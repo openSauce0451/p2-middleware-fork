@@ -1,7 +1,7 @@
 [package]
 name = "p2-bridge-core"
-version = "0.2.0"
-edition = "2021"
+version = "0.3.0"
+edition = "2024"
 publish = false
 
 [[bin]]
@@ -26,10 +26,9 @@ sha2 = "0.10"
 spake2 = "0.3"
 rsa = "=0.9.10"
 subtle = "=2.6.1"
-urlencoding = "2"
 zeroize = "=1.9.0"
 reqwest = { version = "=0.13.5", optional = true, default-features = false, features = ["blocking", "json", "form", "native-tls"] }
 qrcode = { version = "=0.14.1", optional = true, default-features = false, features = ["svg"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
