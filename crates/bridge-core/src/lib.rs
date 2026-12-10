@@ -29,7 +29,7 @@ pub fn bad(reason: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
 }
 
-pub const BUILD_REVISION: &str = "rev_5";
+pub const BUILD_REVISION: &str = "v0.3.0";
 
 pub fn build_identity_string() -> String {
     format!(
