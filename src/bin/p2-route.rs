@@ -18,9 +18,6 @@ use p2_middleware::{
 #[cfg(not(windows))]
 use tokio::net::UnixStream;
 
-/// Control channel to the GUI: a named pipe on Windows, a Unix domain socket
-/// elsewhere. Both satisfy `AsyncRead + AsyncWrite + Unpin`, which is why
-/// `serve` below is written only once.
 #[cfg(windows)]
 type Channel = NamedPipeClient;
 #[cfg(not(windows))]
@@ -28,33 +25,58 @@ type Channel = UnixStream;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() != 4 || args[0] != "--pipe" || args[2] != "--parent" {
-        eprintln!("usage: p2-route --pipe <name> --parent <pid>");
+
+    let mut journal: Option<std::path::PathBuf> = None;
+
+    let mut store_slot: Option<u8> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--journal" {
+            journal = iter.next().map(std::path::PathBuf::from);
+        } else if arg == "--store-slot" {
+            store_slot = iter.next().and_then(|v| v.parse::<u8>().ok());
+        } else {
+            rest.push(arg);
+        }
+    }
+    if rest.len() != 4 || rest[0] != "--pipe" || rest[2] != "--parent" {
+        eprintln!("usage: p2-route --pipe <name> --parent <pid> [--journal <dir>] [--store-slot <n>]");
         return ExitCode::FAILURE;
     }
-    let parent: u32 = args[3].parse().unwrap_or(0);
-    match run(&args[1], parent) {
+    let parent: u32 = rest[3].parse().unwrap_or(0);
+    match run(&rest[1], parent, journal, store_slot) {
         Ok(true) => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     }
 }
 
-fn run(name: &str, parent: u32) -> io::Result<bool> {
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn run(
+    name: &str,
+    parent: u32,
+    journal: Option<std::path::PathBuf>,
+    store_slot: Option<u8>,
+) -> io::Result<bool> {
     let runtime = control::runtime()?;
     runtime.block_on(async {
-        // `control::client` is the platform transport: it validates the name
-        // grammar and verifies the far end is the process that launched us.
+
         let mut stream = control::client(name, parent)?;
-        let result = serve(&mut stream).await;
+        let result = serve(&mut stream, journal, store_slot).await;
         if let Err(reason) = result {
-            // A closed reporting channel must not abort recovery.
+
             let _ = control::send(&mut stream, &serde_json::json!({"event": reason})).await;
         }
         Ok(result.is_ok())
     })
 }
 
-async fn serve(stream: &mut Channel) -> Result<(), &'static str> {
+#[allow(unused_variables)]
+async fn serve(
+    stream: &mut Channel,
+    journal: Option<std::path::PathBuf>,
+    store_slot: Option<u8>,
+) -> Result<(), &'static str> {
     let mut lines = Lines::default();
     let line = tokio::time::timeout(Duration::from_secs(30), lines.next(stream))
         .await
@@ -70,10 +92,28 @@ async fn serve(stream: &mut Channel) -> Result<(), &'static str> {
         return Err("administrator_required");
     }
 
-    // `JournalStore` + `NativeHost` are the platform pair: the Linux
-    // network/journalling modules, or the Windows IpHelper address aliases
-    // plus the firewall-record journal. Both implement `session::Network`.
-    let store = JournalStore::open().map_err(|_| "store_unavailable")?;
-    let mut host = NativeHost::new(store).map_err(|_| "store_unavailable")?;
-    session::run(stream, lines, &mut host).await
+    #[cfg(not(windows))]
+    let mut host = {
+        let store = match journal {
+            Some(dir) => JournalStore::open_in(&dir),
+            None => JournalStore::open(),
+        }
+        .map_err(|_| "store_unavailable")?;
+        NativeHost::new(store).map_err(|_| "store_unavailable")?
+    };
+    #[cfg(windows)]
+    let mut host = {
+
+        let mut store = JournalStore::open().map_err(|_| "store_unavailable")?;
+        if let Some(slot) = store_slot {
+            store = match JournalStore::open_slotted(slot) {
+                Ok(s) => s,
+                Err(_) => return Err("store_unavailable"),
+            };
+        }
+        NativeHost::new(store).map_err(|_| "store_unavailable")?
+    };
+
+    let result = session::run(stream, lines, &mut host).await;
+    result
 }
