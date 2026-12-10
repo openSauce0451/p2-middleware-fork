@@ -5,13 +5,12 @@ resolver = "2"
 [package]
 name = "p2-middleware"
 version = "0.2.0-dev"
-edition = "2021"
+edition = "2024"
 rust-version = "1.88"
 publish = false
 description = "Local desktop gateway for stock console co-op"
 
 [dependencies]
-# Existing dependencies stay the same
 eframe = { version = "0.33.3", features = ["glow"] }
 p2-bridge-core = { path = "crates/bridge-core" }
 qrcode = { version = "=0.14.1", features = ["image"] }
@@ -23,9 +22,6 @@ zeroize = "=1.9.0"
 base64 = "=0.22.1"
 rand = "=0.8.5"
 tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "time"] }
-
-# NEW: For cross-platform IPC (Unix sockets on Linux)
-tokio-stream = "0.1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
