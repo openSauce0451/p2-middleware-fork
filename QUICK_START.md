@@ -94,10 +94,6 @@ sudo ./p2-middleware
 
 **First time signing into Steam from the PS3:** the window (or terminal) shows a **QR code** (on the terminal it's drawn as blocky ASCII art). Open the **Steam mobile app** on your phone, tap the shield/Steam Guard icon → *Scan a QR code*, and point it at your screen. Approved — the PS3 is now signed into Steam through the middleware.
 
-A stream of log lines follows — that's normal. You're watching for these good signs:
-
-The Steam sign-in approving (above) and the bridge starting.
-
 ---
 
 ## Step 6 — Play!
