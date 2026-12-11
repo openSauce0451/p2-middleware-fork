@@ -1,4 +1,3 @@
-//! Explicit user-initiated UAC launch. No credentials or network configuration in arguments.
 use std::{
     io, mem,
     os::windows::{
@@ -49,11 +48,16 @@ pub fn launch(path: &Path, name: &str, parent: u32) -> io::Result<Process> {
     }
     let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
-    // The validated pipe grammar has no quotes, spaces or shell metacharacters.
-    let args: Vec<u16> = format!("--pipe {name} --parent {parent}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+
+    let mut args_text = format!("--pipe {name} --parent {parent}");
+    if let Some(slot) = std::env::var_os("P2_WINDOWS_STORE_SLOT") {
+        if let Some(text) = slot.to_str() {
+            if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+                args_text.push_str(&format!(" --store-slot {text}"));
+            }
+        }
+    }
+    let args: Vec<u16> = args_text.encode_utf16().chain([0]).collect();
     struct Com;
     impl Drop for Com {
         fn drop(&mut self) {

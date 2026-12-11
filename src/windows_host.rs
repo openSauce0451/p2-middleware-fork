@@ -1,7 +1,5 @@
-//! Windows host operations. System changes are only reachable through the gated route helper.
-use crate::{config::Settings, network::hidden};
+use crate::network::hidden;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Input is bounded JSON on stdin, not interpolated into executable PowerShell text.
 const SCRIPT: &str = include_str!("windows_host.ps1");
 pub fn command(operation: &str, args: Value) -> io::Result<Value> {
     let script = if matches!(
@@ -108,6 +105,23 @@ pub struct JournalStore {
 impl JournalStore {
     pub fn open() -> io::Result<Self> {
         let value = command("secure_store", json!({}))?;
+        let root = PathBuf::from(
+            value
+                .as_str()
+                .ok_or_else(|| io::Error::other("store_path"))?,
+        );
+        Self::lock(root)
+    }
+
+    pub fn open_slotted(slot: u8) -> io::Result<Self> {
+        if slot == 0 {
+
+            return Self::open();
+        }
+        if !(1..=crate::slot::MAX_SLOTS).contains(&slot) {
+            return Err(io::Error::other("store_slot_range"));
+        }
+        let value = command("secure_store", json!({ "slot": slot }))?;
         let root = PathBuf::from(
             value
                 .as_str()

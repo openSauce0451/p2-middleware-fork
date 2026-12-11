@@ -1,24 +1,13 @@
-//! Linux native gateway.
-//!
-//! Deviations from the Windows implementation, and why:
-//!
-//! * `SkipAsSource` has no Linux equivalent, so the legacy CM addresses are placed on
-//!   a dedicated dummy interface. They stay locally deliverable without becoming
-//!   source-address candidates on the uplink.
-//! * nftables cannot match an executable path, so the Windows rule's `-Program`
-//!   clause has no direct analogue; matching is by interface, source and port.
-//! * Lifetimes use `valid_lft`/`preferred_lft`, refreshed on the same 60s tick.
-
 use crate::{
-    journal_linux::{atomic_replace, JournalStore},
+    journal_linux::{atomic_replace, JournalLock, JournalStore},
     request::Request,
     session::Network,
 };
 use p2_bridge_core::legacy_cm::LEGACY_CM;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io,
+    fs::{self, OpenOptions},
+    io::{self, Write},
     net::Ipv4Addr,
     process::Command,
     time::{Duration, Instant},
@@ -37,21 +26,24 @@ struct Record {
     peer: Ipv4Addr,
     previous_forwarding: bool,
     forwarding_intent: bool,
+
+    #[serde(default)]
+    adopted: bool,
 }
 
 impl Record {
     fn validate(&self) -> io::Result<()> {
-        if self.schema != 1
+        if !matches!(self.schema, 1 | 2)
             || self.index == 0
             || !self.local.is_private()
             || !self.peer.is_private()
             || self.local == self.peer
             || self.iface.is_empty()
             || self.iface.contains('/')
-            {
-                return Err(io::Error::other("native_record_invalid"));
-            }
-            Ok(())
+        {
+            return Err(io::Error::other("native_record_invalid"));
+        }
+        Ok(())
     }
 }
 
@@ -80,7 +72,9 @@ fn ip(args: &[&str]) -> io::Result<()> {
 }
 
 fn has_address(iface: &str, addr: Ipv4Addr) -> io::Result<bool> {
-    let out = Command::new("ip").args(["-o", "addr", "show", "dev", iface]).output()?;
+    let out = Command::new("ip")
+        .args(["-o", "addr", "show", "dev", iface])
+        .output()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let needle = format!("{addr}/32");
     Ok(text.split_whitespace().any(|f| f == needle))
@@ -96,8 +90,16 @@ fn address_present_anywhere(addr: Ipv4Addr) -> io::Result<bool> {
 fn add_address(iface: &str, addr: Ipv4Addr) -> io::Result<()> {
     let lifetime = LIFETIME.to_string();
     ip(&[
-        "addr", "add", &format!("{addr}/32"), "dev", iface,
-       "valid_lft", &lifetime, "preferred_lft", &lifetime, "nodad",
+        "addr",
+        "add",
+        &format!("{addr}/32"),
+        "dev",
+        iface,
+        "valid_lft",
+        &lifetime,
+        "preferred_lft",
+        &lifetime,
+        "nodad",
     ])
 }
 
@@ -113,7 +115,7 @@ fn forwarding(iface: &str) -> io::Result<bool> {
 fn set_forwarding(iface: &str, on: bool) -> io::Result<()> {
     fs::write(
         format!("/proc/sys/net/ipv4/conf/{iface}/forwarding"),
-            if on { "1" } else { "0" },
+        if on { "1" } else { "0" },
     )?;
     if on {
         fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
@@ -123,23 +125,45 @@ fn set_forwarding(iface: &str, on: bool) -> io::Result<()> {
 
 pub struct NativeHost {
     store: JournalStore,
+
+    #[allow(dead_code)]
+    guard: JournalLock,
     renewed: Option<Instant>,
     failed: bool,
 }
 
 impl NativeHost {
-    pub fn new(store: JournalStore) -> Self {
-        Self { store, renewed: None, failed: false }
+
+    pub fn new(store: JournalStore) -> io::Result<Self> {
+        let guard = store
+            .lock()
+            .map_err(|e| io::Error::new(e.kind(), format!("journal lock unavailable: {e}")))?;
+        Ok(Self {
+            store,
+            guard,
+            renewed: None,
+            failed: false,
+        })
     }
 
     fn read(&self) -> io::Result<Option<Record>> {
         let base = self.store.native_path();
         let pending = base.with_extension("next");
-        let path = if pending.exists() { pending } else { base };
+
+        let path = match fs::symlink_metadata(&pending) {
+            Ok(m) if m.is_file() && m.len() == 0 => {
+                fs::remove_file(&pending)?;
+                base
+            }
+            Ok(_) => pending,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => base,
+            Err(e) => return Err(e),
+        };
         match fs::read(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
             Ok(bytes) if bytes.len() > 16384 => Err(io::Error::other("native_record_size")),
+            Ok(bytes) if bytes.is_empty() => Err(io::Error::other("native_record_torn")),
             Ok(bytes) => {
                 let r: Record = serde_json::from_slice(&bytes)?;
                 r.validate()?;
@@ -152,7 +176,15 @@ impl NativeHost {
         r.validate()?;
         let path = self.store.native_path();
         let next = path.with_extension("next");
-        fs::write(&next, serde_json::to_vec(r)?)?;
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&next)?;
+        file.write_all(&serde_json::to_vec(r)?)?;
+        file.sync_all()?;
+        drop(file);
         atomic_replace(&next, &path)
     }
 
@@ -169,6 +201,14 @@ impl NativeHost {
     }
 
     fn restore(&mut self) -> io::Result<()> {
+
+        if !crate::tunnel_claim::machine_claimed_by_any_process() {
+            crate::tunnel_setup::remove_journalled();
+            crate::tunnel_setup::remove_journalled_tproxy();
+
+            crate::tunnel_setup::remove_ufs_redirect();
+
+        }
         self.renewed = None;
         self.failed = false;
         let Some(r) = self.read()? else {
@@ -178,13 +218,17 @@ impl NativeHost {
         if r.forwarding_intent {
             failed |= set_forwarding(&r.iface, r.previous_forwarding).is_err();
         }
-        for addr in LEGACY_CM {
-            match has_address(&r.iface, addr) {
-                Ok(true) => failed |= del_address(&r.iface, addr).is_err(),
-                Ok(false) => {}
-                Err(_) => failed = true,
+        if !r.adopted {
+
+            for addr in LEGACY_CM {
+                match has_address(&r.iface, addr) {
+                    Ok(true) => failed |= del_address(&r.iface, addr).is_err(),
+                    Ok(false) => {}
+                    Err(_) => failed = true,
+                }
             }
         }
+
         if failed {
             return Err(io::Error::other("native_cleanup_incomplete"));
         }
@@ -198,19 +242,34 @@ impl NativeHost {
         }
         let plan = request.settings.validate().map_err(io::Error::other)?;
         let iface = interface_name(request.interface)?;
-        for addr in LEGACY_CM {
-            if address_present_anywhere(addr)? {
-                return Err(io::Error::other("native_address_conflict"));
+
+        let complete_set_present = {
+            let out = Command::new("ip").args(["-o", "addr", "show"]).output()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            LEGACY_CM
+                .iter()
+                .all(|a| text.split_whitespace().any(|f| f == format!("{a}/32")))
+        };
+        let adopted = if complete_set_present {
+
+            true
+        } else {
+            for addr in LEGACY_CM {
+                if address_present_anywhere(addr)? {
+                    return Err(io::Error::other("native_address_conflict"));
+                }
             }
-        }
+            false
+        };
         let mut r = Record {
-            schema: 1,
+            schema: 2,
             index: request.interface,
             iface,
             local: plan.pc,
             peer: plan.ps3,
             previous_forwarding: forwarding(&interface_name(request.interface)?)?,
             forwarding_intent: false,
+            adopted,
         };
         self.write(&r)?;
         if let Err(e) = self.configure(&mut r) {
@@ -222,43 +281,60 @@ impl NativeHost {
     }
 
     fn configure(&self, r: &mut Record) -> io::Result<()> {
-        for addr in LEGACY_CM {
-            add_address(&r.iface, addr)?;
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if LEGACY_CM.iter().all(|a| has_address(&r.iface, *a).unwrap_or(false)) {
-                break;
+
+        if !r.adopted {
+            for addr in LEGACY_CM {
+                add_address(&r.iface, addr)?;
             }
-            if Instant::now() >= deadline {
-                return Err(io::Error::other("address_timeout"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if LEGACY_CM
+                    .iter()
+                    .all(|a| has_address(&r.iface, *a).unwrap_or(false))
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("address_timeout"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
         if !r.previous_forwarding {
             r.forwarding_intent = true;
             self.write(r)?;
             set_forwarding(&r.iface, true)?;
         }
-        // NOTE: no firewall rule. Traffic to the CM /32s is delivered locally, so none
-        // is needed while the INPUT policy is ACCEPT. Under a restrictive policy, add:
-        //   nft add rule inet filter input iifname "<iface>" ip saddr <ps3> \
-        //       ip daddr { <cm addresses> } tcp dport 27017 accept
+
         Ok(())
     }
 
     fn renew(&mut self) -> io::Result<()> {
         let r = self
-        .read()?
-        .ok_or_else(|| io::Error::other("native_record_missing"))?;
+            .read()?
+            .ok_or_else(|| io::Error::other("native_record_missing"))?;
         let lifetime = LIFETIME.to_string();
         for addr in LEGACY_CM {
+            if r.adopted {
+
+                if !address_present_anywhere(addr)? {
+                    add_address(&r.iface, addr)?;
+                }
+                continue;
+            }
             if !has_address(&r.iface, addr)? {
                 return Err(io::Error::other("address_missing"));
             }
             ip(&[
-                "addr", "change", &format!("{addr}/32"), "dev", &r.iface,
-               "valid_lft", &lifetime, "preferred_lft", &lifetime,
+                "addr",
+                "change",
+                &format!("{addr}/32"),
+                "dev",
+                &r.iface,
+                "valid_lft",
+                &lifetime,
+                "preferred_lft",
+                &lifetime,
             ])?;
         }
         Ok(())

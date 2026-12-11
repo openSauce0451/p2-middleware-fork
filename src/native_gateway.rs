@@ -1,4 +1,3 @@
-//! Native TCP delivery via fixed legacy CM /32 addresses. No packet driver.
 use crate::{
     session::Network,
     windows_host::{self, JournalStore, Request},
@@ -17,7 +16,6 @@ use windows_sys::Win32::{
     Foundation::ERROR_NOT_FOUND, NetworkManagement::IpHelper::*, Networking::WinSock::*,
 };
 
-// Short lifetimes bound a crashed helper; an active session renews them.
 const LIFETIME: u32 = 720;
 const RENEW: Duration = Duration::from_secs(60);
 fn key(index: u32, ip: Ipv4Addr) -> MIB_UNICASTIPADDRESS_ROW {
@@ -47,7 +45,7 @@ fn lookup(mut row: MIB_UNICASTIPADDRESS_ROW) -> io::Result<Option<MIB_UNICASTIPA
         code => Err(io::Error::from_raw_os_error(code as i32)),
     }
 }
-/// Only an identity for matching a firewall rule, never a program to execute.
+
 fn valid_bridge_path(value: &str) -> bool {
     let path = std::path::Path::new(value);
     path.is_absolute()
@@ -66,6 +64,7 @@ struct Address {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
+
     schema: u8,
     index: u32,
     luid: u64,
@@ -77,11 +76,17 @@ struct Record {
     firewall_intent: bool,
     forwarding_intent: bool,
     addresses: Vec<Address>,
+
+    #[serde(default)]
+    tunnel_remote: Option<Ipv4Addr>,
+
+    #[serde(default)]
+    adopted: bool,
 }
 impl Record {
     fn validate(&self) -> io::Result<()> {
         let suffix = self.name.strip_prefix("p2-middleware-").unwrap_or("");
-        if self.schema != 1
+        if !matches!(self.schema, 1 | 2)
             || self.index == 0
             || self.luid == 0
             || !self.local.is_private()
@@ -91,14 +96,37 @@ impl Record {
             || suffix.len() != 16
             || !suffix.bytes().all(|b| b.is_ascii_hexdigit())
             || (self.previous_forwarding && self.forwarding_intent)
-            || self.addresses.len() > LEGACY_CM.len()
-            || self
-                .addresses
-                .iter()
-                .zip(LEGACY_CM)
-                .any(|(a, expected)| a.ip != expected)
         {
             return Err(io::Error::other("native_record_invalid"));
+        }
+
+        if self.schema != 1 && self.schema != 2 {
+            return Err(io::Error::other("native_record_invalid"));
+        }
+
+        if self.addresses.len() > LEGACY_CM.len() + 1 {
+            return Err(io::Error::other("native_record_invalid"));
+        }
+        let legacy_slots = self.addresses.len().min(LEGACY_CM.len());
+        if self.addresses[..legacy_slots]
+            .iter()
+            .zip(LEGACY_CM)
+            .any(|(a, expected)| a.ip != expected)
+        {
+            return Err(io::Error::other("native_record_invalid"));
+        }
+        if self.addresses.len() == LEGACY_CM.len() + 1 {
+            match self.tunnel_remote {
+                Some(remote)
+                    if remote.is_private()
+                        && remote != self.local
+                        && remote != self.peer
+                        && self.addresses[LEGACY_CM.len()].ip == remote =>
+                {
+                    ()
+                }
+                _ => return Err(io::Error::other("native_record_invalid")),
+            }
         }
         Ok(())
     }
@@ -123,18 +151,19 @@ pub struct NativeHost {
     failed: bool,
 }
 impl NativeHost {
-    pub fn new(store: JournalStore) -> Self {
-        Self {
+    pub fn new(store: JournalStore) -> io::Result<Self> {
+        Ok(Self {
             store,
             renewed: None,
             failed: false,
-        }
+        })
     }
     fn renew(&mut self) -> io::Result<()> {
         let r = self
             .read()?
             .ok_or_else(|| io::Error::other("native_record_missing"))?;
         for a in &r.addresses {
+
             let mut row = lookup(r.row(a.ip))
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("address_missing"))?;
@@ -150,12 +179,16 @@ impl NativeHost {
         }
         Ok(())
     }
+
     fn read(&self) -> io::Result<Option<Record>> {
         let base = self.store.native_path();
         let pending = base.with_extension("next");
-        // A flushed pending update can contain newer mutation intent than the base.
-        // An incomplete pending file blocks recovery rather than losing that intent.
+
         let path = match fs::symlink_metadata(&pending) {
+            Ok(m) if m.is_file() && m.len() == 0 && m.file_attributes() & 0x400 == 0 => {
+                fs::remove_file(&pending)?;
+                base
+            }
             Ok(_) => pending,
             Err(e) if e.kind() == io::ErrorKind::NotFound => base,
             Err(e) => return Err(e),
@@ -179,6 +212,7 @@ impl NativeHost {
         r.validate()?;
         Ok(Some(r))
     }
+
     fn write(&self, r: &Record) -> io::Result<()> {
         r.validate()?;
         let path = self.store.native_path();
@@ -231,6 +265,7 @@ impl NativeHost {
                 .is_err();
             }
         }
+
         for a in &r.addresses {
             let result = (|| -> io::Result<()> {
                 if let Some(row) = lookup(r.row(a.ip)).map_err(io::Error::other)? {
@@ -260,6 +295,16 @@ impl NativeHost {
             return Err(io::Error::other("recovery_required"));
         }
         let plan = request.settings.validate().map_err(io::Error::other)?;
+
+        let tunnel = match &request.settings.tunnel {
+            None => None,
+            Some(_) => Some(request.settings.tunnel_plan().map_err(io::Error::other)?),
+        };
+        if let Some(t) = &tunnel {
+            if t.remote_ps3 == plan.ps3 || t.remote_ps3 == plan.pc {
+                return Err(io::Error::other("tunnel_remote_overlaps_local"));
+            }
+        }
         let state = windows_host::command(
             "interface",
             json!({"index":request.interface,"local":plan.pc}),
@@ -275,10 +320,17 @@ impl NativeHost {
         let primary = lookup(key(request.interface, plan.pc))
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("interface_changed"))?;
-        // Refuse an existing address on ANY interface, rather than taking ownership.
-        windows_host::command("native_addresses_free", json!({"addresses":LEGACY_CM}))?;
+
+        let adopted = {
+            let answer = windows_host::command(
+                "native_addresses_free",
+                json!({"addresses":LEGACY_CM}),
+            )?;
+            answer == "adopted"
+        };
         let mut r = Record {
-            schema: 1,
+
+            schema: 2,
             index: request.interface,
             luid: unsafe { primary.InterfaceLuid.Value },
             local: plan.pc,
@@ -294,13 +346,44 @@ impl NativeHost {
             firewall_intent: false,
             forwarding_intent: false,
             addresses: vec![],
+            tunnel_remote: tunnel.as_ref().map(|t| t.remote_ps3),
+            adopted,
         };
         self.write(&r)?;
         let result = (|| -> io::Result<()> {
-            for ip in LEGACY_CM {
-                r.addresses.push(Address { ip, created: None });
+
+            if !r.adopted {
+                for ip in LEGACY_CM {
+                    r.addresses.push(Address { ip, created: None });
+                    self.write(&r)?;
+                    let mut row = r.row(ip);
+                    row.OnLinkPrefixLength = 32;
+                    row.SkipAsSource = true;
+                    row.PrefixOrigin = IpPrefixOriginManual;
+                    row.SuffixOrigin = IpSuffixOriginManual;
+                    row.ValidLifetime = LIFETIME;
+                    row.PreferredLifetime = LIFETIME;
+                    let code = unsafe { CreateUnicastIpAddressEntry(&row) };
+                    if code != 0 {
+                        return Err(io::Error::from_raw_os_error(code as i32));
+                    }
+                    r.addresses.last_mut().unwrap().created = Some(
+                        lookup(row)
+                            .map_err(io::Error::other)?
+                            .ok_or_else(|| io::Error::other("address_missing"))?
+                            .CreationTimeStamp,
+                    );
+                    self.write(&r)?;
+                }
+            }
+
+            if let Some(t) = &tunnel {
+                r.addresses.push(Address {
+                    ip: t.remote_ps3,
+                    created: None,
+                });
                 self.write(&r)?;
-                let mut row = r.row(ip);
+                let mut row = r.row(t.remote_ps3);
                 row.OnLinkPrefixLength = 32;
                 row.SkipAsSource = true;
                 row.PrefixOrigin = IpPrefixOriginManual;

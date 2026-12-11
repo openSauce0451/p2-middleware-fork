@@ -1,8 +1,3 @@
-//! Linux control transport: Unix domain sockets with `SO_PEERCRED` verification.
-//!
-//! Replaces the Windows named-pipe transport. The framing (`Lines`, `send`,
-//! `Command`) is shared and unchanged; only the carrier and the peer checks differ.
-
 use rand::RngCore;
 
 use std::{
@@ -16,12 +11,10 @@ use std::{
 
 use tokio::net::{UnixListener, UnixStream};
 
-pub use crate::control_common::{runtime, Lines, send};
+pub use crate::control_common::{runtime, send, Lines};
 
-/// `sun_path` is 108 bytes including the NUL terminator.
 const MAX_PATH: usize = 100;
 
-/// Per-user directory that only the invoking user (and root) can enter.
 fn runtime_dir() -> io::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let path = PathBuf::from(dir);
@@ -29,8 +22,7 @@ fn runtime_dir() -> io::Result<PathBuf> {
             return Ok(path);
         }
     }
-    // Fallback under /tmp. Ownership is verified so a squatted path is refused
-    // rather than silently used.
+
     let uid = unsafe { libc::getuid() };
     let path = PathBuf::from(format!("/tmp/p2-middleware-{uid}"));
     match std::fs::symlink_metadata(&path) {
@@ -49,7 +41,6 @@ fn runtime_dir() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Random, unguessable socket path for `parent`.
 pub fn socket_path(parent: u32) -> io::Result<PathBuf> {
     let dir = runtime_dir()?;
     let mut random = [0u8; 16];
@@ -69,11 +60,11 @@ pub fn validate_name(name: &str, parent: u32) -> io::Result<()> {
     };
     let prefix = format!("p2-{parent}-");
     let valid = parent != 0
-    && path.is_absolute()
-    && file
-    .strip_prefix(&prefix)
-    .and_then(|s| s.strip_suffix(".sock"))
-    .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        && path.is_absolute()
+        && file
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".sock"))
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     if valid {
         Ok(())
     } else {
@@ -81,17 +72,16 @@ pub fn validate_name(name: &str, parent: u32) -> io::Result<()> {
     }
 }
 
-/// `(pid, uid, gid)` of the process at the far end of `stream`.
 fn peer_credentials(stream: &UnixStream) -> io::Result<(u32, u32, u32)> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
-                         libc::SOL_SOCKET,
-                         libc::SO_PEERCRED,
-                         (&mut cred as *mut libc::ucred).cast(),
-                         &mut len,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
         )
     };
     if rc != 0 {
@@ -100,7 +90,6 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<(u32, u32, u32)> {
     Ok((cred.pid as u32, cred.uid, cred.gid))
 }
 
-/// UID the helper must present, given our own privilege level.
 fn expected_helper_uid() -> u32 {
     if crate::elevation_linux::elevated() {
         unsafe { libc::getuid() }
@@ -121,12 +110,11 @@ fn verify_uid(stream: &UnixStream, expected: u32) -> io::Result<()> {
     }
 }
 
-/// Helper side: the controller must be the process that launched us.
 pub fn verify_server(stream: &UnixStream, parent: u32) -> io::Result<()> {
     let (pid, uid, _) = peer_credentials(stream)?;
     let expected_uid = std::env::var("PKEXEC_UID")
-    .ok()
-    .and_then(|v| v.parse::<u32>().ok());
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
     let uid_ok = expected_uid.is_none_or(|expected| expected == uid);
     if pid == parent && uid_ok {
         Ok(())
@@ -138,22 +126,19 @@ pub fn verify_server(stream: &UnixStream, parent: u32) -> io::Result<()> {
     }
 }
 
-/// Bound listener. Removes its socket file on drop.
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
 }
 
 impl Server {
-    /// Wait for the elevated helper and verify its credentials.
+
     pub async fn connect(&self) -> io::Result<UnixStream> {
         let (stream, _) = self.listener.accept().await?;
         verify_uid(&stream, expected_helper_uid())?;
         Ok(stream)
     }
 
-    /// Test hook: accept a peer with a chosen UID, so the happy path can be
-    /// exercised without actually elevating.
     #[cfg(test)]
     async fn connect_as(&self, expected_uid: u32) -> io::Result<UnixStream> {
         let (stream, _) = self.listener.accept().await?;
@@ -171,7 +156,7 @@ impl Drop for Server {
 pub fn server(name: &str) -> io::Result<Server> {
     validate_name(name, std::process::id())?;
     let path = PathBuf::from(name);
-    // A stale socket from a crashed run is ours to replace; anything else is not.
+
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(&path)?,
         Ok(_) => return Err(io::Error::other("socket_path_occupied")),
@@ -265,8 +250,7 @@ mod tests {
 
     #[test]
     fn rejects_unelevated_helper() {
-        // Meaningless when the test itself runs as root, since then the peer
-        // legitimately is root.
+
         if unsafe { libc::getuid() } == 0 {
             return;
         }
@@ -289,7 +273,7 @@ mod tests {
 
         let runtime = runtime().unwrap();
         runtime.block_on(async {
-            // Connect and hold briefly so accept() returns, then let it drop.
+
             if let Ok(stream) = client(&text, pid) {
                 drop(stream);
             }

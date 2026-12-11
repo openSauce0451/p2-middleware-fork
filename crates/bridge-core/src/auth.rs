@@ -1,4 +1,3 @@
-//! Local Steam QR authorization. Refresh tokens remain in memory or an explicit SSH pipe.
 use crate::{
     bad,
     gateway::{event, Authorization},
@@ -126,7 +125,6 @@ pub fn authorize(qr: &Path, cm: SocketAddr) -> io::Result<Authorization> {
     result
 }
 
-/// QR challenges go directly to the desktop. No token or challenge file is created.
 pub fn authorize_interactive(
     cm: SocketAddr,
     cancelled: &dyn Fn() -> bool,
@@ -191,6 +189,8 @@ pub fn authorize_interactive(
             }
             let token = p::bytes(&fields, 3)?.unwrap_or_default();
             let account = p::bytes(&fields, 6)?.unwrap_or_default();
+
+            let access = p::bytes(&fields, 4)?.unwrap_or_default();
             if !token.is_empty() && !account.is_empty() {
                 let auth = Authorization {
                     account_name: std::str::from_utf8(account)
@@ -199,6 +199,11 @@ pub fn authorize_interactive(
                     refresh_token: std::str::from_utf8(token)
                         .map_err(|_| bad("token_utf8"))?
                         .into(),
+                    access_token: std::str::from_utf8(access)
+                        .map_err(|_| bad("access_token_utf8"))?
+                        .into(),
+
+                    tunnel_key: None,
                     cm,
                 };
                 auth.validate()?;

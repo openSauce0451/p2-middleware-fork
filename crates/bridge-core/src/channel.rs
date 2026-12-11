@@ -1,5 +1,3 @@
-//! Independent CM channels; legacy envelope derived from our handshake lab.
-//! Modern HMAC-IV/OAEP contract: pinned SteamKit references (see notices).
 use crate::bad;
 use aes::{
     cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit},
@@ -17,6 +15,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 const MAX_FRAME: usize = crate::protocol::MAX_MESSAGE + 32;
+#[derive(Clone)]
 pub struct Envelope {
     key: [u8; 32],
     hmac: bool,
@@ -149,7 +148,7 @@ fn decrypt(key: &[u8; 32], packet: &[u8]) -> io::Result<Vec<u8>> {
         iv = saved;
     }
     let pad = *out.last().unwrap() as usize;
-    // Stricter than the old client's receiver: our evidence requires valid sender padding.
+
     if pad == 0 || pad > 16 || !out[out.len() - pad..].iter().all(|b| *b == pad as u8) {
         return Err(bad("pkcs7_invalid"));
     }
