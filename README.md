@@ -1,4 +1,6 @@
-## ! INFO: This is a fork for Linux compatibility. Read the [LINUX README](https://github.com/openSauce0451/p2-middleware-linux/blob/main/README_LINUX.md)
+## ! INFO: This is a fork for Linux and gameplay tunnel compatibility.
+## Read the [LINUX README](https://github.com/openSauce0451/p2-middleware-fork/blob/main/README_LINUX.md)
+## Read the [QUICK START (v0.3.0)](https://github.com/openSauce0451/p2-middleware-fork/blob/dev/QUICK_START.md)
 
 # P2 middleware
 
