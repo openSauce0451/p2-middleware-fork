@@ -11,7 +11,6 @@
 
 ## ⚠️ KNOWN BUGS:
 
-- POTENTIAL WINDOWS BUG (v0.3.0): Run the middleware in the terminal if Steam sign-in does not work!
 - Local split-screen co-op progress might get reset when using the middleware online. **Make backups of your save files!** Workaround by playing in one continuous session
 - Possible game kick at chapter transitions
 - (v0.3.0) Experimental Steam Cloud save sync
