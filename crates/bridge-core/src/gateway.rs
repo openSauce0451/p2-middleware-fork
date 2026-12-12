@@ -194,7 +194,7 @@ pub fn translate_login(input: &[u8], account: &str, token: &str) -> io::Result<V
     let os_type: i32 = std::env::var("P2M_LOGIN_OS_TYPE")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(-300);
+        .unwrap_or(20);
     p::vi(7, os_type as i64 as u64, &mut body);
     p::vi(8, 1, &mut body);
 
