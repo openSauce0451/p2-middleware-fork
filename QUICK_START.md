@@ -1,4 +1,4 @@
-# p2-middleware-fork — PS3 Co-op Over the Internet (v0.3.0)
+# p2-middleware-fork — PS3 Co-op Over the Internet (v0.3.2)
 
 **Play Portal 2 co-op on your PS3 with a friend on their PS3 in another house — no port forwarding, no router wizardry.** Each of you runs a small program (the "middleware") on the PC sitting next to your console. The two programs find each other over the Internet and carry the game traffic between your PS3s, encrypted, as if the consoles were in the same room.
 
@@ -11,9 +11,9 @@
 
 ## ⚠️ KNOWN BUGS:
 
-- Local split-screen co-op progress might get reset when using the middleware online. **Make backups of your save files!** Workaround by playing in one continuous session
-- Possible game kick at chapter transitions
-- (v0.3.0) Experimental Steam Cloud save sync
+- Local split-screen co-op progress might get reset when using the middleware online - v0.3.2 should fix that but more reports needed. **Make backups of your save files!** Workaround by playing in one continuous session
+- Possible game kick at chapter transitions (especially after chapter/course 3)
+- (v0.3.2) Experimental Auto-Cloud for Single Player
 
 ---
 
