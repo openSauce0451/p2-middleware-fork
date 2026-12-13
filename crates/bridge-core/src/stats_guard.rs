@@ -24,8 +24,8 @@ fn registry() -> &'static Mutex<Vec<Stored>> {
 
 fn preserve_enabled() -> bool {
     std::env::var_os("P2M_STATS_PRESERVE")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+        .map(|v| v != "0")
+        .unwrap_or(true)
 }
 
 pub fn remember_store(message: &[u8]) {
@@ -168,7 +168,7 @@ mod tests {
             if on {
                 std::env::set_var("P2M_STATS_PRESERVE", "1");
             } else {
-                std::env::remove_var("P2M_STATS_PRESERVE");
+                std::env::set_var("P2M_STATS_PRESERVE", "0");
             }
         }
         f();
