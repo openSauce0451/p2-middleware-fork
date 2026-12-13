@@ -2107,7 +2107,7 @@ impl eframe::App for App {
                     let mut engine = self.settings.sync_engine;
                     ui.add_enabled_ui(signed_out, |ui| {
                         if ui
-                            .checkbox(&mut engine, "Enable Steam Cloud sync (alpha)")
+                            .checkbox(&mut engine, "Enable Auto-Cloud for Single Player (alpha)")
                             .changed()
                         {
                             self.settings.sync_engine = engine;
