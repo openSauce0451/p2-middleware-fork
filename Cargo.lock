@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "p2-bridge-core"
-version = "0.2.0-dev"
+version = "0.3.3"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2959,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "p2-middleware"
-version = "0.2.0-dev"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "eframe",
