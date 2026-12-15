@@ -1,4 +1,4 @@
-# p2-middleware-fork — PS3 Co-op Over the Internet (v0.3.2)
+# p2-middleware-fork — PS3 Co-op Over the Internet (v0.3.3)
 
 **Play Portal 2 co-op on your PS3 with a friend on their PS3 in another house — no port forwarding, no router wizardry.** Each of you runs a small program (the "middleware") on the PC sitting next to your console. The two programs find each other over the Internet and carry the game traffic between your PS3s, encrypted, as if the consoles were in the same room.
 
@@ -11,7 +11,7 @@
 
 ## ⚠️ KNOWN BUGS:
 
-- Local split-screen co-op progress might get reset when using the middleware online - v0.3.2 should fix that but more reports needed. **Make backups of your save files!** Workaround by playing in one continuous session
+- Local split-screen co-op progress or gestures/emotes might get reset when using the middleware online - v0.3.2 should fix that but more reports needed. **Make backups of your save files!** Workaround by playing in one continuous session
 - Possible game kick at chapter transitions (especially after chapter/course 3)
 - (v0.3.2) Experimental Auto-Cloud for Single Player
 
@@ -89,7 +89,7 @@ Turn your VPN on before starting the middleware (Enable **Moderate NAT** or **NA
 sudo ./p2-middleware
 ```
 
-**On Windows** — right-click the program's icon and choose **Run as administrator**. **POTENTIAL WINDOWS BUG**: Run the middleware in the terminal if Steam sign-in does not work!
+**On Windows** — right-click the program's icon and choose **Run as administrator**.
 
 **First time signing into Steam from the PS3:** the window (or terminal) shows a **QR code** (on the terminal it's drawn as blocky ASCII art). Open the **Steam mobile app** on your phone, tap the shield/Steam Guard icon → *Scan a QR code*, and point it at your screen. Approved — the PS3 is now signed into Steam through the middleware.
 
