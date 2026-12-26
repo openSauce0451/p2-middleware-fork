@@ -89,7 +89,7 @@ Turn your VPN on before starting the middleware (Enable **Moderate NAT** or **NA
 sudo ./p2-middleware
 ```
 
-**On Windows** — right-click the program's icon and choose **Run as administrator**. **POTENTIAL WINDOWS BUG**: Run the middleware in the terminal if Steam sign-in does not work!
+**On Windows** — right-click the program's icon and choose **Run as administrator**.
 
 **First time signing into Steam from the PS3:** the window (or terminal) shows a **QR code** (on the terminal it's drawn as blocky ASCII art). Open the **Steam mobile app** on your phone, tap the shield/Steam Guard icon → *Scan a QR code*, and point it at your screen. Approved — the PS3 is now signed into Steam through the middleware.
 
