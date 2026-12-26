@@ -10,6 +10,24 @@ const EMSG_STORE_USER_STATS_RESPONSE: u32 = 821;
 
 const REGISTRY_CAP: usize = 64;
 
+static COURSE3_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn observe_map_edge(message: &[u8]) {
+    let Some(edge) = crate::lobby_member_obs::observe_map_edge(message) else {
+        return;
+    };
+    match edge {
+        crate::lobby_member_obs::MapTransition::EnterWall5 => {
+            COURSE3_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+            event("stats_guard_course3_armed", json!({"trigger": "enter mp_coop_wall_5"}));
+        }
+        crate::lobby_member_obs::MapTransition::ExitWall5 => {
+            COURSE3_ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+            event("stats_guard_course3_disarmed", json!({"trigger": "exit mp_coop_wall_5 -> mp_coop_start"}));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Stored {
     crc: u64,
@@ -113,6 +131,8 @@ pub fn inspect(message: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
+    let course3_hit = COURSE3_ARMED.load(std::sync::atomic::Ordering::SeqCst);
+
     if failed.iter().any(|(id, _)| lookup(*id).is_none()) {
         event(
             "stats_guard_preserve_degraded",
@@ -120,6 +140,31 @@ pub fn inspect(message: &[u8]) -> Option<Vec<u8>> {
         );
         return None;
     }
+
+    if course3_hit {
+        let mut stripped_body = Vec::with_capacity(body.len());
+        for f in bf {
+            if f.number == 4 && f.wire == 2 {
+                continue;
+            }
+            stripped_body.extend(f.raw);
+        }
+        let stripped = Zeroizing::new(p::message(
+            EMSG_STORE_USER_STATS_RESPONSE,
+            header,
+            &stripped_body,
+        ));
+        event(
+            "stats_guard_course3_suppressed",
+            json!({
+                "crc_stats": crc,
+                "stripped_entries": failed.len(),
+                "bytes": stripped.len(),
+            }),
+        );
+        return Some(stripped.to_vec());
+    }
+
     let mut new_body = Vec::with_capacity(body.len());
     for f in bf {
         if f.number != 4 || f.wire != 2 {
@@ -163,7 +208,10 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn with_preserve(on: bool, f: impl FnOnce()) {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = match ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         unsafe {
             if on {
                 std::env::set_var("P2M_STATS_PRESERVE", "1");
@@ -173,6 +221,7 @@ mod tests {
         }
         f();
         unsafe { std::env::remove_var("P2M_STATS_PRESERVE") };
+        COURSE3_ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn frame_5466(crc: u64, stats: &[(u64, u64)]) -> Vec<u8> {
@@ -292,6 +341,63 @@ mod tests {
             assert_eq!(reg.len(), REGISTRY_CAP);
             assert_eq!(reg.last().unwrap().crc, (REGISTRY_CAP + 9) as u64);
             drop(reg);
+        });
+    }
+
+    fn course3_store(crc: u64) -> Vec<u8> {
+        frame_5466(
+            crc,
+            &[
+                (5200, 9929),
+                (5201, 455),
+                (5202, 2561),
+                (5003, 1_728_053_248),
+            ],
+        )
+    }
+
+    #[test]
+    fn course3_suppression_strips_failed_entries() {
+        with_preserve(true, || {
+            COURSE3_ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+            remember_store(&course3_store(111));
+            COURSE3_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let frame = frame_821(111, &[(5200, 0), (5201, 0), (5202, 0), (5003, 0)], 0);
+            let out = inspect(&frame).expect("course-3 suppression rewrites");
+            assert_eq!(failed_ids(&out), vec![]);
+            let (_, _, body) = p::proto(&out).unwrap();
+            assert_eq!(p::uint(&p::fields(body).unwrap(), 3).unwrap(), Some(111));
+            assert!(COURSE3_ARMED.load(std::sync::atomic::Ordering::SeqCst));
+            let again = frame_821(111, &[(5200, 0)], 0);
+            let out2 = inspect(&again).expect("still stripped inside episode");
+            assert_eq!(failed_ids(&out2), vec![]);
+            COURSE3_ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+            let after = frame_821(111, &[(5200, 0)], 0);
+            let out3 = inspect(&after).expect("global preserve restored after exit");
+            assert_eq!(failed_ids(&out3), vec![(5200, 9929)]);
+        });
+    }
+
+    #[test]
+    fn course3_armed_flag_does_not_leak_to_unrelated_821() {
+        with_preserve(true, || {
+            COURSE3_ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+            remember_store(&course3_store(222));
+            COURSE3_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let frame = frame_821(333, &[(5057, 0)], 0);
+            assert!(inspect(&frame).is_none());
+        });
+    }
+
+    #[test]
+    fn course3_stat_ids_alone_no_longer_arm() {
+        with_preserve(true, || {
+            COURSE3_ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+            remember_store(&course3_store(444));
+            assert!(!COURSE3_ARMED.load(std::sync::atomic::Ordering::SeqCst));
+            let frame = frame_821(444, &[(5200, 0)], 0);
+            let out = inspect(&frame).expect("plain preserve path applies");
+            assert_eq!(failed_ids(&out), vec![(5200, 9929)]);
         });
     }
 }

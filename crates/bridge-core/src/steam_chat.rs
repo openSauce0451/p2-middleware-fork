@@ -305,11 +305,89 @@ impl From<io::Error> for SteamChatError {
     }
 }
 
+pub(crate) enum ChatIo {
+    Tcp {
+        stream: TcpStream,
+        envelope: Envelope,
+    },
+    Ws {
+        ch: crate::steam_ws::WsChannel,
+        pending: std::collections::VecDeque<Vec<u8>>,
+    },
+}
+
+impl ChatIo {
+    fn tcp(stream: TcpStream, envelope: Envelope) -> Self {
+        ChatIo::Tcp { stream, envelope }
+    }
+
+    fn ws(ch: crate::steam_ws::WsChannel) -> Self {
+        ChatIo::Ws {
+            ch,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn is_ws(&self) -> bool {
+        matches!(self, ChatIo::Ws { .. })
+    }
+
+    fn transport_name(&self) -> &'static str {
+        match self {
+            ChatIo::Tcp { .. } => "tcp",
+            ChatIo::Ws { .. } => "ws",
+        }
+    }
+
+    fn send(&mut self, message: &[u8], deadline: Instant) -> io::Result<()> {
+        match self {
+            ChatIo::Tcp { stream, envelope } => {
+                channel::send_frame(stream, &envelope.encode(message), deadline)
+            }
+            ChatIo::Ws { ch, .. } => ch.send(message),
+        }
+    }
+
+    fn recv(&mut self, deadline: Instant) -> io::Result<Vec<u8>> {
+        match self {
+            ChatIo::Tcp { stream, envelope } => {
+                let frame = channel::read_frame(stream, deadline)?;
+                match envelope.decode(&frame) {
+                    Ok(decoded) => Ok(decoded),
+                    Err(_) => Ok(frame),
+                }
+            }
+            ChatIo::Ws { ch, pending } => {
+                if let Some(out) = pending.pop_front() {
+                    return Ok(out);
+                }
+                let frame = ch.recv(deadline)?;
+                for m in crate::steam_ws::unwrap_envelope(&frame) {
+                    let mut out = Vec::with_capacity(8 + m.header.len() + m.body.len());
+                    out.extend((m.emsg | 0x8000_0000).to_le_bytes());
+                    out.extend((m.header.len() as u32).to_le_bytes());
+                    out.extend(&m.header);
+                    out.extend(&m.body);
+                    pending.push_back(out);
+                }
+                pending
+                    .pop_front()
+                    .ok_or_else(|| io::Error::other("ws frame carried no inner messages"))
+            }
+        }
+    }
+
+    fn keepalive(&mut self) {
+        if let ChatIo::Ws { ch, .. } = self {
+            if ch.idle_secs() >= 20 {
+                let _ = ch.send_keepalive();
+            }
+        }
+    }
+}
+
 pub struct SteamChatChannel {
-    stream: TcpStream,
-
-    envelope: Envelope,
-
+    io: ChatIo,
     steamid: u64,
 
     session: i64,
@@ -341,17 +419,152 @@ impl SteamChatChannel {
         deadline: Instant,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, SteamChatError> {
-        let (mut stream, envelope) =
-            connect_cm_fallback(auth, deadline).map_err(SteamChatError::Io)?;
+        let ws_enabled = !matches!(
+            std::env::var("P2M_CM_WS").as_deref(),
+            Ok("0") | Ok("false")
+        );
+        let ws_hosts: usize = std::env::var("P2M_CM_WS_HOSTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or(8);
 
+        #[derive(Clone)]
+        enum Cand {
+            Ws(String),
+            Tcp(std::net::SocketAddr),
+        }
+        let mut cands: Vec<Cand> = Vec::new();
+        if ws_enabled {
+            let hosts = crate::auth::directory_ws_fast();
+            for h in hosts.iter().take(ws_hosts) {
+                cands.push(Cand::Ws(h.clone()));
+            }
+            gateway::event(
+                "steam_chat_ws_directory",
+                json!({"hosts": cands.len(), "ws_hosts": ws_hosts}),
+            );
+        }
+        let mut tcp_cands: Vec<std::net::SocketAddr> = vec![auth.cm];
+        if cands.is_empty() {
+            if let Ok(list) = crate::auth::directory() {
+                for cm in list {
+                    if !tcp_cands.contains(&cm) {
+                        tcp_cands.push(cm);
+                    }
+                }
+            }
+        }
+        for cm in tcp_cands {
+            cands.push(Cand::Tcp(cm));
+        }
+
+        static ATTEMPT: AtomicU64 = AtomicU64::new(0);
+        let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed) as usize;
+        let order = rotate_order(&cands, attempt);
+        gateway::event(
+            "steam_chat_rotate",
+            json!({"attempt": attempt, "candidates": cands.len()}),
+        );
+
+        let mut last_err = String::new();
+        for cand in order {
+            let (io, label) = match cand {
+                Cand::Ws(host) => {
+                    let d = deadline.min(Instant::now() + Duration::from_secs(3));
+                    match crate::steam_ws::WsChannel::connect(host, 443, d) {
+                        Ok(ch) => {
+                            gateway::event("steam_chat_ws_connected", json!({"host": host}));
+                            (ChatIo::ws(ch), format!("ws:{host}"))
+                        }
+                        Err(e) => {
+                            gateway::event(
+                                "steam_chat_ws_attempt_failed",
+                                json!({"host": host, "error": e.to_string()}),
+                            );
+                            last_err = e.to_string();
+                            continue;
+                        }
+                    }
+                }
+                Cand::Tcp(cm) => {
+                    match channel::connect(
+                        *cm,
+                        deadline.min(Instant::now() + Duration::from_secs(10)),
+                    ) {
+                        Ok((stream, envelope)) => {
+                            gateway::event(
+                                "steam_chat_tcp_connected",
+                                json!({"cm": cm.to_string()}),
+                            );
+                            (ChatIo::tcp(stream, envelope), format!("tcp:{cm}"))
+                        }
+                        Err(e) => {
+                            gateway::event(
+                                "steam_chat_cm_attempt_failed",
+                                json!({"cm": cm.to_string(), "error": e.to_string()}),
+                            );
+                            last_err = e.to_string();
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            gateway::event(
+                "steam_chat_transport",
+                json!({"transport": io.transport_name(), "ws": io.is_ws(), "addr": label}),
+            );
+
+            match Self::logon_on(io, auth, deadline, cancel.clone(), &label) {
+                Ok((io, steamid, session)) => {
+                    return Ok(Self {
+                        io,
+                        steamid,
+                        session,
+                        peer_steamid,
+                        marker: room_marker(code),
+                        is_host,
+                        job_seq: Arc::new(AtomicU64::new(1)),
+                        cancel,
+                        deadline,
+                        last_sent: None,
+                        last_sent_at: Instant::now(),
+                        resend_count: 0,
+                        resend_every: RETRANSMIT_EVERY,
+                        highest_seen: None,
+                    });
+                }
+                Err(e) => {
+                    gateway::event(
+                        "steam_chat_logon_rotate",
+                        json!({"addr": label, "error": e.to_string()}),
+                    );
+                    last_err = e.to_string();
+                    continue;
+                }
+            }
+        }
+        gateway::event(
+            "steam_chat_rotation_exhausted",
+            json!({"candidates": cands.len(), "last_error": last_err}),
+        );
+        Err(SteamChatError::LoginFailed(
+            "no CM accepted the logon after rotating through all candidates",
+        ))
+    }
+
+    fn logon_on(
+        mut io: ChatIo,
+        auth: &Authorization,
+        deadline: Instant,
+        cancel: Arc<AtomicBool>,
+        label: &str,
+    ) -> Result<(ChatIo, u64, i64), SteamChatError> {
         let mut hello = Vec::new();
         p::vi(1, p::MODERN_PROTOCOL, &mut hello);
-        channel::send_frame(
-            &mut stream,
-            &envelope.encode(&p::message(9805, &[], &hello)),
-            deadline,
-        )
-        .map_err(SteamChatError::Io)?;
+        io.send(&p::message(9805, &[], &hello), deadline)
+            .map_err(SteamChatError::Io)?;
 
         let logon = match gateway::cached_console_logon() {
             Some(captured) => {
@@ -361,11 +574,10 @@ impl SteamChatChannel {
                     &auth.refresh_token,
                 ) {
                     Ok(translated) => {
-
                         gateway::event("steam_chat_logon_source", json!({
                             "source": "cached_console_logon",
                         }));
-                        channel::send_frame(&mut stream, &envelope.encode(&translated), deadline)
+                        io.send(&translated, deadline)
                             .map_err(SteamChatError::Io)?;
                         translated
                     }
@@ -374,33 +586,9 @@ impl SteamChatChannel {
                             "source": "synthetic_fallback",
                             "reason": e.to_string(),
                         }));
-                        let mut body = Vec::new();
-                        p::vi(1, p::MODERN_PROTOCOL, &mut body);
-                        p::vi(5, 1771, &mut body);
-                        p::bin(6, b"english", &mut body);
-                        p::vi(7, 20, &mut body);
-                        p::vi(8, 1, &mut body);
-                        let obf_ip = (local_lan_ipv4() ^ 0xBAAD_F00Du32).to_le_bytes();
-                        let mut ip_msg = Vec::with_capacity(6);
-                        p::fixed32(1, u32::from_le_bytes(obf_ip) as u64, &mut ip_msg);
-                        p::bin(11, &ip_msg, &mut body);
-                        p::vi(21, 20, &mut body);
-                        p::bin(30, &standalone_machine_id(), &mut body);
-                        p::bin(50, auth.account_name.as_bytes(), &mut body);
-                        p::bin(96, hostname_or_fallback().as_bytes(), &mut body);
-                        p::vi(102, 1, &mut body);
-                        p::bin(108, auth.refresh_token.as_bytes(), &mut body);
-                        let synthetic = p::identity(
-                            &p::message(5514, &[], &body),
-                            0x0110_0001_0000_0000,
-                            0,
-                        )?;
-                        channel::send_frame(
-                            &mut stream,
-                            &envelope.encode(&synthetic),
-                            deadline,
-                        )
-                        .map_err(SteamChatError::Io)?;
+                        let synthetic = synthetic_chat_logon(auth)?;
+                        io.send(&synthetic, deadline)
+                            .map_err(SteamChatError::Io)?;
                         synthetic
                     }
                 }
@@ -410,28 +598,8 @@ impl SteamChatChannel {
                     "source": "synthetic_fallback",
                     "reason": "no console logon captured yet this run",
                 }));
-                let mut body = Vec::new();
-                p::vi(1, p::MODERN_PROTOCOL, &mut body);
-                p::vi(5, 1771, &mut body);
-                p::bin(6, b"english", &mut body);
-                p::vi(7, 20, &mut body);
-                p::vi(8, 1, &mut body);
-                let obf_ip = (local_lan_ipv4() ^ 0xBAAD_F00Du32).to_le_bytes();
-                let mut ip_msg = Vec::with_capacity(6);
-                p::fixed32(1, u32::from_le_bytes(obf_ip) as u64, &mut ip_msg);
-                p::bin(11, &ip_msg, &mut body);
-                p::vi(21, 20, &mut body);
-                p::bin(30, &standalone_machine_id(), &mut body);
-                p::bin(50, auth.account_name.as_bytes(), &mut body);
-                p::bin(96, hostname_or_fallback().as_bytes(), &mut body);
-                p::vi(102, 1, &mut body);
-                p::bin(108, auth.refresh_token.as_bytes(), &mut body);
-                let synthetic = p::identity(
-                    &p::message(5514, &[], &body),
-                    0x0110_0001_0000_0000,
-                    0,
-                )?;
-                channel::send_frame(&mut stream, &envelope.encode(&synthetic), deadline)
+                let synthetic = synthetic_chat_logon(auth)?;
+                io.send(&synthetic, deadline)
                     .map_err(SteamChatError::Io)?;
                 synthetic
             }
@@ -458,22 +626,18 @@ impl SteamChatChannel {
         'wait: loop {
             if Instant::now() >= session_deadline || cancel.load(Ordering::Relaxed) {
                 gateway::event("steam_chat_logon_timeout", json!({
+                    "addr": label,
                     "note": "5514 sent but no 751 LogOnResponse within 20 s",
                     "cancelled": cancel.load(Ordering::Relaxed),
                 }));
                 return Err(SteamChatError::LoginFailed("timeout awaiting logon response"));
             }
             let frame_deadline = session_deadline.min(Instant::now() + Duration::from_secs(2));
-            let packet = match channel::read_frame(&mut stream, frame_deadline) {
+            let packet = match io.recv(frame_deadline) {
                 Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            let packet = match envelope.decode(&packet) {
-                Ok(decoded) => decoded,
                 Err(_) => {
-
-                    packet
+                    io.keepalive();
+                    continue;
                 }
             };
 
@@ -534,32 +698,14 @@ impl SteamChatChannel {
         }
 
         if steamid == 0 {
-
             return Err(SteamChatError::LoginFailed("logon response lacked steamid"));
         }
-
-        Ok(Self {
-            stream,
-            envelope,
-            steamid,
-            session,
-            peer_steamid,
-            marker: room_marker(code),
-            is_host,
-            job_seq: Arc::new(AtomicU64::new(1)),
-            cancel,
-            deadline,
-            last_sent: None,
-            last_sent_at: Instant::now(),
-            resend_count: 0,
-            resend_every: RETRANSMIT_EVERY,
-            highest_seen: None,
-        })
+        Ok((io, steamid, session))
     }
 
     pub fn fetch_friends(&mut self, cap: usize) -> io::Result<Vec<FriendEntry>> {
         fetch_friends_on(
-            &mut self.stream, &self.envelope, self.steamid, self.session,
+            &mut self.io, self.steamid, self.session,
             self.cancel.as_ref(), self.job_seq.clone(), cap,
         )
     }
@@ -577,11 +723,7 @@ impl SteamChatChannel {
 
         let header = build_call_header(next_gid(&self.job_seq), self.steamid, self.session);
         let packet = p::message(EMSG_SERVICE_METHOD_CALL, &header, &req);
-        channel::send_frame(
-            &mut self.stream,
-            &self.envelope.encode(&packet),
-            self.deadline,
-        )?;
+        self.io.send(&packet, self.deadline)?;
         self.last_sent = Some(body);
         self.last_sent_at = Instant::now();
 
@@ -603,10 +745,10 @@ impl SteamChatChannel {
                 return Err(io::Error::other("steam chat: no pairing frame in time"));
             }
             let frame_deadline = Instant::now() + Duration::from_millis(200);
-            let packet = match channel::read_frame(&mut self.stream, frame_deadline) {
+            let packet = match self.io.recv(frame_deadline) {
                 Ok(v) => v,
                 Err(_) => {
-
+                    self.io.keepalive();
                     if !self.is_host {
                         if let Some(repeat) = self.last_sent.clone() {
                             if self.resend_count >= RESEND_CAP {
@@ -633,11 +775,7 @@ impl SteamChatChannel {
                                     &header,
                                     &req,
                                 );
-                                let _ = channel::send_frame(
-                                    &mut self.stream,
-                                    &self.envelope.encode(&packet),
-                                    self.deadline,
-                                );
+                                let _ = self.io.send(&packet, self.deadline);
                                 self.resend_count += 1;
                                 self.resend_every =
                                     (self.resend_every * 2).min(RETRANSMIT_CEILING);
@@ -653,10 +791,6 @@ impl SteamChatChannel {
                 }
             };
 
-            let packet = match self.envelope.decode(&packet) {
-                Ok(decoded) => decoded,
-                Err(_) => packet,
-            };
             let members = match p::flatten(&packet) {
                 Ok(v) => v,
                 Err(_) => vec![packet],
@@ -777,6 +911,41 @@ impl From<io::Error> for FetchFriendsError {
     }
 }
 
+fn rotate_order<'a, T>(cands: &'a [T], attempt: usize) -> Vec<&'a T> {
+    let n = cands.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let rot = attempt % n;
+    (0..n).map(|i| &cands[(rot + i) % n]).collect()
+}
+
+fn synthetic_chat_logon(auth: &Authorization) -> Result<Vec<u8>, SteamChatError> {
+    let mut body = Vec::new();
+    p::vi(1, p::MODERN_PROTOCOL, &mut body);
+    p::vi(5, 1771, &mut body);
+    p::bin(6, b"english", &mut body);
+    p::vi(7, 20, &mut body);
+    p::vi(8, 1, &mut body);
+    let obf_ip = (local_lan_ipv4() ^ 0xBAAD_F00Du32).to_le_bytes();
+    let mut ip_msg = Vec::with_capacity(6);
+    p::fixed32(1, u32::from_le_bytes(obf_ip) as u64, &mut ip_msg);
+    p::bin(11, &ip_msg, &mut body);
+    p::vi(21, 20, &mut body);
+    p::bin(30, &standalone_machine_id(), &mut body);
+    p::bin(50, auth.account_name.as_bytes(), &mut body);
+    p::bin(96, hostname_or_fallback().as_bytes(), &mut body);
+    p::vi(102, 1, &mut body);
+    p::bin(108, auth.refresh_token.as_bytes(), &mut body);
+    let synthetic = p::identity(
+        &p::message(5514, &[], &body),
+        0x0110_0001_0000_0000,
+        0,
+    )?;
+    Ok(synthetic)
+}
+
+#[allow(dead_code)]
 fn connect_cm_fallback(
     auth: &Authorization,
     deadline: Instant,
@@ -1161,20 +1330,18 @@ fn xml_unescape(s: &str) -> String {
 }
 
 fn fetch_friends_on(
-    stream: &mut TcpStream,
-    envelope: &Envelope,
+    io: &mut ChatIo,
     steamid: u64,
     session: i64,
     cancel: &AtomicBool,
     job_seq: Arc<AtomicU64>,
     cap: usize,
 ) -> io::Result<Vec<FriendEntry>> {
-
     let jobid = next_gid(&job_seq);
     let header = build_rpc_header(TARGET_FRIENDSLIST, jobid, steamid, session);
 
     let packet = p::message(EMSG_SERVICE_METHOD_CALL, &header, &[]);
-    channel::send_frame(stream, &envelope.encode(&packet), Instant::now() + Duration::from_secs(5))?;
+    io.send(&packet, Instant::now() + Duration::from_secs(5))?;
     gateway::event("friends_list_requested", serde_json::json!({
         "rpc": TARGET_FRIENDSLIST,
         "jobid": jobid,
@@ -1187,15 +1354,11 @@ fn fetch_friends_on(
         }
 
         let frame_deadline = Instant::now() + Duration::from_secs(2);
-        let packet = match channel::read_frame(stream, frame_deadline) {
+        let packet = match io.recv(frame_deadline) {
             Ok(v) => v,
             Err(_) => continue,
         };
 
-        let packet = match envelope.decode(&packet) {
-            Ok(decoded) => decoded,
-            Err(_) => packet,
-        };
         let members = match p::flatten(&packet) {
             Ok(v) => v,
             Err(_) => vec![packet],
@@ -1318,8 +1481,7 @@ fn parse_persona_state(body: &[u8]) -> io::Result<Vec<PersonaPush>> {
 }
 
 fn send_request_friend_data(
-    stream: &mut TcpStream,
-    envelope: &Envelope,
+    io: &mut ChatIo,
     steamid: u64,
     session: i64,
     friend_ids: &[u64],
@@ -1336,7 +1498,7 @@ fn send_request_friend_data(
         p::vi(2, session as i64 as u64, &mut h);
     }
     let packet = p::message(EMSG_REQUEST_FRIEND_DATA, &h, &body);
-    channel::send_frame(stream, &envelope.encode(&packet), deadline)?;
+    io.send(&packet, deadline)?;
     gateway::event("persona_subscription_sent", serde_json::json!({
         "emsg": EMSG_REQUEST_FRIEND_DATA,
         "friends": friend_ids.len(),
@@ -1345,17 +1507,15 @@ fn send_request_friend_data(
 }
 
 fn collect_persona_pushes(
-    stream: &mut TcpStream,
-    envelope: &Envelope,
+    io: &mut ChatIo,
     wanted: &[u64],
     deadline: Instant,
 ) -> io::Result<Vec<PersonaPush>> {
     let mut seen: std::collections::HashMap<u64, PersonaPush> =
         std::collections::HashMap::new();
     while Instant::now() < deadline {
-
         let frame_deadline = Instant::now() + Duration::from_secs(2);
-        let packet = match channel::read_frame(stream, frame_deadline) {
+        let packet = match io.recv(frame_deadline) {
             Ok(v) => v,
             Err(_) => {
                 if seen.len() >= wanted.len() {
@@ -1364,8 +1524,6 @@ fn collect_persona_pushes(
                 continue;
             }
         };
-
-        let Ok(packet) = envelope.decode(&packet) else { continue };
         let members = match p::flatten(&packet) {
             Ok(v) => v,
             Err(_) => vec![packet],
@@ -1408,7 +1566,7 @@ pub fn fetch_friends(
             SteamChatError::Io(e) => FetchFriendsError::Io(e),
         })?;
     let mut friends = fetch_friends_on(
-        &mut ch.stream, &ch.envelope, ch.steamid, ch.session,
+        &mut ch.io, ch.steamid, ch.session,
         ch.cancel.as_ref(), ch.job_seq.clone(), cap,
     )
     .map_err(|e| {
@@ -1423,14 +1581,14 @@ pub fn fetch_friends(
         let ids: Vec<u64> = friends.iter().map(|f| f.steamid).collect();
         let sub_deadline = Instant::now() + Duration::from_secs(5);
         if send_request_friend_data(
-            &mut ch.stream, &ch.envelope, ch.steamid, ch.session,
+            &mut ch.io, ch.steamid, ch.session,
             &ids, sub_deadline,
         )
         .is_ok()
         {
             let push_deadline = Instant::now() + Duration::from_secs(8);
             if let Ok(pushes) =
-                collect_persona_pushes(&mut ch.stream, &ch.envelope, &ids, push_deadline)
+                collect_persona_pushes(&mut ch.io, &ids, push_deadline)
             {
                 for push in pushes {
                     if let Some(f) = friends.iter_mut().find(|f| f.steamid == push.steamid) {
@@ -1453,6 +1611,35 @@ pub fn fetch_friends(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotate_order_starts_at_attempt_and_wraps() {
+        let cands = vec!["a", "b", "c"];
+        assert_eq!(rotate_order(&cands, 0), vec![&"a", &"b", &"c"]);
+        assert_eq!(rotate_order(&cands, 1), vec![&"b", &"c", &"a"]);
+        assert_eq!(rotate_order(&cands, 2), vec![&"c", &"a", &"b"]);
+        assert_eq!(rotate_order(&cands, 3), vec![&"a", &"b", &"c"]);
+    }
+
+    #[test]
+    fn rotate_order_empty_and_single() {
+        let empty: Vec<&str> = Vec::new();
+        assert!(rotate_order(&empty, 5).is_empty());
+        let one = vec!["only"];
+        assert_eq!(rotate_order(&one, 9), vec![&"only"]);
+    }
+
+    #[test]
+    fn rotate_order_never_drops_or_repeats() {
+        let cands: Vec<u32> = (0..7).collect();
+        for attempt in 0..20usize {
+            let order = rotate_order(&cands, attempt);
+            assert_eq!(order.len(), cands.len());
+            let mut seen: Vec<u32> = order.iter().map(|x| **x).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, cands);
+        }
+    }
 
     #[test]
     fn body_roundtrip() {

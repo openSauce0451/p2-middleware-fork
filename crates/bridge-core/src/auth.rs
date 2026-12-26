@@ -269,6 +269,147 @@ to bypass discovery."
     );
     Err(bad("directory_all_rungs_failed"))
 }
+
+use std::sync::{Mutex as StdMutex, OnceLock};
+
+const WS_DIR_TTL: Duration = Duration::from_secs(600);
+const WS_DIR_SHORT_TIMEOUT: Duration = Duration::from_secs(4);
+
+struct WsCache {
+    hosts: Vec<String>,
+    fetched_at: Option<Instant>,
+}
+
+fn ws_cache() -> &'static StdMutex<WsCache> {
+    static C: OnceLock<StdMutex<WsCache>> = OnceLock::new();
+    C.get_or_init(|| {
+        StdMutex::new(WsCache {
+            hosts: Vec::new(),
+            fetched_at: None,
+        })
+    })
+}
+
+fn http_short(timeout: Duration) -> io::Result<Client> {
+    Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(timeout)
+        .user_agent("Portal2LocalGateway/0.1")
+        .build()
+        .map_err(|_| bad("https_client"))
+}
+
+fn fetch_ws_directory(timeout: Duration) -> io::Result<Vec<String>> {
+    let url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cellid=0&cmtype=websockets&realm=steamglobal";
+    let body = bounded(
+        http_short(timeout)?
+            .get(url)
+            .header("User-Agent", "Portal2LocalGateway/0.1")
+            .send()
+            .map_err(|_| bad("cm_directory_https"))?,
+        1024 * 1024,
+    )?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| bad("directory_json"))?;
+    let list = value["response"]["serverlist"]
+        .as_array()
+        .ok_or_else(|| bad("directory_schema"))?;
+    let mut out = Vec::new();
+    for item in list.iter().take(256) {
+        if item["type"].as_str() != Some("websockets") {
+            continue;
+        }
+        if let Some(host) = item["endpoint"].as_str().and_then(|e| e.split(':').next()) {
+            if !host.is_empty() && !out.iter().any(|x: &String| x == host) {
+                out.push(host.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(bad("directory_no_ws_cm"));
+    }
+    Ok(out)
+}
+
+pub fn directory_ws_fast() -> Vec<String> {
+    if let Ok(c) = ws_cache().lock() {
+        if let Some(at) = c.fetched_at {
+            if at.elapsed() < WS_DIR_TTL && !c.hosts.is_empty() {
+                return c.hosts.clone();
+            }
+        }
+    }
+    match fetch_ws_directory(WS_DIR_SHORT_TIMEOUT) {
+        Ok(hosts) => {
+            event(
+                "auth_ws_directory_refreshed",
+                json!({"hosts": hosts.len(), "timeout_ms": WS_DIR_SHORT_TIMEOUT.as_millis()}),
+            );
+            if let Ok(mut c) = ws_cache().lock() {
+                c.hosts = hosts.clone();
+                c.fetched_at = Some(Instant::now());
+            }
+            hosts
+        }
+        Err(e) => {
+            event("auth_ws_directory_short_failed", json!({"error": e.to_string()}));
+            ws_cache()
+                .lock()
+                .map(|c| c.hosts.clone())
+                .unwrap_or_default()
+        }
+    }
+}
+
+pub fn warm_ws_directory() {
+    let _ = directory_ws_fast();
+}
+
+pub fn directory_ws_result() -> io::Result<Vec<String>> {
+    if let Ok(c) = ws_cache().lock() {
+        if let Some(at) = c.fetched_at {
+            if at.elapsed() < WS_DIR_TTL && !c.hosts.is_empty() {
+                return Ok(c.hosts.clone());
+            }
+        }
+    }
+    match fetch_ws_directory(WS_DIR_SHORT_TIMEOUT) {
+        Ok(hosts) => {
+            event(
+                "auth_ws_directory_refreshed",
+                json!({"hosts": hosts.len(), "timeout_ms": WS_DIR_SHORT_TIMEOUT.as_millis()}),
+            );
+            if let Ok(mut c) = ws_cache().lock() {
+                c.hosts = hosts.clone();
+                c.fetched_at = Some(Instant::now());
+            }
+            Ok(hosts)
+        }
+        Err(e) => {
+            let cached = ws_cache()
+                .lock()
+                .map(|c| c.hosts.clone())
+                .unwrap_or_default();
+            if cached.is_empty() {
+                Err(e)
+            } else {
+                Ok(cached)
+            }
+        }
+    }
+}
+
+pub fn directory_ws() -> io::Result<Vec<String>> {
+    let hosts = fetch_ws_directory(Duration::from_secs(15))?;
+    if let Ok(mut c) = ws_cache().lock() {
+        c.hosts = hosts.clone();
+        c.fetched_at = Some(Instant::now());
+    }
+    Ok(hosts)
+}
+
 fn rpc(client: &Client, method: &str, body: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     let encoded = Zeroizing::new(STANDARD.encode(body));
     bounded(

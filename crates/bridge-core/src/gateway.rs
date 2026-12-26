@@ -711,31 +711,111 @@ pub fn relay_with_lobby_policies(
     deadline: Instant,
     policies: LobbyPolicies,
 ) -> io::Result<()> {
-    let (steam, upstream) = channel::connect(
-        auth.cm,
-        deadline.min(Instant::now() + Duration::from_secs(15)),
-    )?;
+    let connect = dial_cm(auth, deadline)?;
     event(
         "official_channel_ready",
-        json!({"rsa_oaep_sha1":true,"hmac_verified_on_receive":true}),
+        json!({
+            "rsa_oaep_sha1": true,
+            "hmac_verified_on_receive": true,
+            "transport": connect.transport_name(),
+        }),
     );
-    relay_connected(ps3, steam, upstream, auth, deadline, policies)
+    relay_connected(ps3, connect, auth, deadline, policies)
 }
+
+fn dial_cm(auth: &Authorization, deadline: Instant) -> io::Result<channel::CmTransport> {
+    const PER_ATTEMPT_SECS: u64 = 10;
+    let ws_enabled = !matches!(
+        std::env::var("P2M_CM_WS").as_deref(),
+        Ok("0") | Ok("false")
+    );
+    let ws_hosts: usize = std::env::var("P2M_CM_WS_HOSTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 32))
+        .unwrap_or(4);
+    let mut last_err: Option<String> = None;
+    let mut note = |s: String| last_err = Some(s);
+    if ws_enabled {
+        match crate::auth::directory_ws_result() {
+            Ok(hosts) => {
+                for host in hosts.iter().take(ws_hosts) {
+                    let d = deadline.min(Instant::now() + Duration::from_secs(PER_ATTEMPT_SECS));
+                    match crate::steam_ws::WsChannel::connect(host, 443, d) {
+                        Ok(ch) => {
+                            event("official_relay_ws_connected", json!({ "host": host }));
+                            return Ok(channel::CmTransport::ws(ch));
+                        }
+                        Err(err) => {
+                            note(err.to_string());
+                            event(
+                                "official_relay_ws_attempt_failed",
+                                json!({ "host": host, "error": err.to_string() }),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                note(e.to_string());
+                event(
+                    "official_relay_ws_directory_failed",
+                    json!({ "error": e.to_string() }),
+                );
+            }
+        }
+    }
+
+    let attempt_tcp = |cm: SocketAddr| -> io::Result<channel::CmTransport> {
+        let d = deadline.min(Instant::now() + Duration::from_secs(PER_ATTEMPT_SECS));
+        channel::connect(cm, d).map(|(s, e)| channel::CmTransport::tcp(s, e))
+    };
+    match attempt_tcp(auth.cm) {
+        Ok(t) => return Ok(t),
+        Err(e) => {
+            note(e.to_string());
+            event(
+                "official_relay_cm_fallback",
+                json!({ "stored_cm": auth.cm.to_string(), "first_error": e.to_string() }),
+            );
+        }
+    }
+    if let Ok(candidates) = crate::auth::directory() {
+        for cm in candidates.iter().take(6) {
+            if *cm == auth.cm {
+                continue;
+            }
+            match attempt_tcp(*cm) {
+                Ok(t) => {
+                    event("official_relay_cm_recovered", json!({ "cm": cm.to_string() }));
+                    return Ok(t);
+                }
+                Err(err) => {
+                    note(err.to_string());
+                    event(
+                        "official_relay_cm_attempt_failed",
+                        json!({ "cm": cm.to_string(), "error": err.to_string() }),
+                    );
+                }
+            }
+        }
+    }
+    Err(io::Error::other(format!(
+        "no CM transport answered (last error: {})",
+        last_err.unwrap_or_default()
+    )))
+}
+
 fn relay_connected(
     mut ps3: TcpStream,
-    mut steam: TcpStream,
-    upstream: Envelope,
+    steam: channel::CmTransport,
     auth: &Authorization,
     deadline: Instant,
     policies: LobbyPolicies,
 ) -> io::Result<()> {
     let mut hello = Vec::new();
     p::vi(1, p::MODERN_PROTOCOL, &mut hello);
-    channel::send_frame(
-        &mut steam,
-        &upstream.encode(&p::message(9805, &[], &hello)),
-        deadline,
-    )?;
+    steam.send_message(&p::message(9805, &[], &hello), deadline)?;
     ps3.set_nodelay(true)?;
     channel::send_frame(
         &mut ps3,
@@ -764,7 +844,7 @@ fn relay_connected(
         &auth.account_name,
         &auth.refresh_token,
     )?);
-    channel::send_frame(&mut steam, &upstream.encode(&translated), deadline)?;
+    steam.send_message(&translated, deadline)?;
     event(
         "login_translated",
         json!({"emsg":5514,"psn_fields_forwarded":false,"steam_token_downstream":false,"login_os_masked":"windows11"}),
@@ -772,7 +852,6 @@ fn relay_connected(
 
     drop(clear);
     drop(translated);
-    let upstream = Arc::new(upstream);
     let shared = Arc::new(Mutex::new(Session {
         cloud: sync_core::CloudSyncState::new(policies.cloud),
                                      steamid: 0,
@@ -786,13 +865,13 @@ fn relay_connected(
 
     shared.lock().unwrap().cloud.set_credentials(&auth.refresh_token);
     let mut from_ps3 = ps3.try_clone()?;
-    let mut to_steam = steam.try_clone()?;
-    let closing_steam = steam.try_clone()?;
     let closing_ps3 = ps3.try_clone()?;
+    let steam = Arc::new(steam);
+    let to_steam = steam.clone();
+    let closing_steam = steam.clone();
 
     let ps3_writes = Arc::new(Mutex::new(ps3.try_clone()?));
     let sender_ps3_writes = ps3_writes.clone();
-    let up = upstream.clone();
     let state = shared.clone();
     let shared_received = Arc::clone(&shared);
     let sender = thread::spawn(move || {
@@ -882,7 +961,7 @@ fn relay_connected(
                     };
                     for extra in up_extras {
                         let extra = Zeroizing::new(extra);
-                        channel::send_frame(&mut to_steam, &up.encode(&extra), deadline)?;
+                        to_steam.send_message(&extra, deadline)?;
                     }
 
                     if let Some(req) = friends_slot().lock().unwrap().take() {
@@ -901,11 +980,7 @@ fn relay_connected(
                         );
 
                         let packet = p::message(151, &header, &[]);
-                        channel::send_frame(
-                            &mut to_steam,
-                            &up.encode(&packet),
-                            deadline,
-                        )?;
+                        to_steam.send_message(&packet, deadline)?;
 
                         friends_pending_jobid()
                             .lock()
@@ -941,7 +1016,7 @@ fn relay_connected(
                         }
                         Some(sync_core::UpAction::Inject(frame)) => {
                             let frame = Zeroizing::new(frame);
-                            channel::send_frame(&mut to_steam, &up.encode(&frame), deadline)?;
+                            to_steam.send_message(&frame, deadline)?;
 
                             message.zeroize();
                             continue;
@@ -1010,6 +1085,7 @@ fn relay_connected(
 
                     if id == 6613 {
                         crate::lobby_member_obs::observe_gameserver("client", &message);
+                        crate::stats_guard::observe_map_edge(&message);
                         if tap_hex_enabled() && !crate::invite_tap::watched(id) {
                             event("lobby_member_data_hex", json!({
                                 "direction": "client",
@@ -1048,7 +1124,7 @@ fn relay_connected(
                         crate::stats_guard::remember_store(&message);
                     }
                     message.zeroize();
-                    channel::send_frame(&mut to_steam, &up.encode(&translated), deadline)?;
+                    to_steam.send_message(&translated, deadline)?;
                     let mut state = state.lock().unwrap();
                     state.downstream_messages += 1;
                     event(
@@ -1061,15 +1137,14 @@ fn relay_connected(
                 }
             }
         })();
-        let _ = closing_steam.shutdown(Shutdown::Both);
+        closing_steam.shutdown();
         let _ = closing_ps3.shutdown(Shutdown::Both);
         result
     });
     let received = (|| -> io::Result<()> {
         let mut login_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
         loop {
-            let packet = channel::read_frame(&mut steam, login_deadline)?;
-            let plain = Zeroizing::new(upstream.decode(&packet)?);
+            let plain = Zeroizing::new(steam.recv_message(login_deadline)?);
             for mut message in p::flatten(&plain)? {
                 let id = p::id(&message)?;
 
@@ -1234,6 +1309,9 @@ fn relay_connected(
 
                     if id == 6614 {
                         crate::lobby_member_obs::observe_host_advertisement(&message);
+                    }
+                    if id == 6613 || id == 6614 {
+                        crate::stats_guard::observe_map_edge(&message);
                     }
                     if tap_hex_enabled() && !crate::invite_tap::watched(id) {
                         event("lobby_member_data_hex", json!({
@@ -1554,7 +1632,7 @@ fn relay_connected(
             }
         }
     })();
-    let _ = steam.shutdown(Shutdown::Both);
+    let _ = steam.shutdown();
     let _ = ps3.shutdown(Shutdown::Both);
     let sent = sender.join().map_err(|_| bad("relay_thread"))?;
     let state = shared_received.lock().unwrap();
