@@ -17,6 +17,7 @@ pub mod lobby_diagnostics;
 pub mod pairing;
 pub mod rendezvous;
 pub mod steam_chat;
+pub mod steam_ws;
 pub mod protocol;
 pub mod stats_guard;
 pub mod stun;
@@ -29,7 +30,7 @@ pub fn bad(reason: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
 }
 
-pub const BUILD_REVISION: &str = "v0.3.3";
+pub const BUILD_REVISION: &str = "v0.4.0";
 
 pub fn build_identity_string() -> String {
     format!(

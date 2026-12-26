@@ -128,3 +128,123 @@ mod tests {
         assert_eq!(privates, vec!["192.168.0.242:27015".to_string()]);
     }
 }
+
+
+use std::sync::Mutex;
+
+static LAST_MAP: Mutex<Option<String>> = Mutex::new(None);
+
+fn extract_map(message: &[u8]) -> Option<String> {
+    let mut prev: &[u8] = &[];
+    for run in message.split(|b| *b == 0) {
+        if !run.is_empty() && run.iter().all(|b| (0x20..=0x7e).contains(b)) {
+            if prev == b"map" {
+                return std::str::from_utf8(run).ok().map(str::to_string);
+            }
+            prev = run;
+        } else {
+            prev = &[];
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapTransition {
+    EnterWall5,
+    ExitWall5,
+}
+
+pub fn observe_map_edge(message: &[u8]) -> Option<MapTransition> {
+    let map = extract_map(message)?;
+    let mut slot = LAST_MAP.lock().ok()?;
+    let prev = slot.clone();
+    *slot = Some(map.clone());
+    match prev.as_deref() {
+        Some("mp_coop_wall_5") if map == "mp_coop_start" => {
+            event("lobby_map_transition", json!({"from": "mp_coop_wall_5", "to": "mp_coop_start"}));
+            Some(MapTransition::ExitWall5)
+        }
+        p if map == "mp_coop_wall_5" && p != Some("mp_coop_wall_5") => {
+            event("lobby_map_transition", json!({"to": "mp_coop_wall_5"}));
+            Some(MapTransition::EnterWall5)
+        }
+        _ => None,
+    }
+}
+
+pub fn observe_map_update(message: &[u8]) -> Option<&'static str> {
+    let map = extract_map(message)?;
+    let mut slot = LAST_MAP.lock().ok()?;
+    let transitioned = slot.as_deref() == Some("mp_coop_wall_5") && map == "mp_coop_start";
+    *slot = Some(map);
+    if transitioned {
+        event("lobby_map_transition", json!({"from": "mp_coop_wall_5", "to": "mp_coop_start"}));
+        Some("mp_coop_wall_5->mp_coop_start")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+
+    static MAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn locked() -> std::sync::MutexGuard<'static, ()> {
+        match MAP_TEST_LOCK.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn kv(map: &str) -> Vec<u8> {
+        let mut v = b"SysSession::OnUpdate\x00update\x00game\x00state\x00game\x00map\x00".to_vec();
+        v.extend_from_slice(map.as_bytes());
+        v.push(0);
+        v.extend_from_slice(&[0x0b, 0x0b, 0x0b, 0x0b]);
+        v
+    }
+
+    #[test]
+    fn extracts_map_from_kv_blob() {
+        let _g = locked();
+        assert_eq!(extract_map(&kv("mp_coop_wall_5")).as_deref(), Some("mp_coop_wall_5"));
+    }
+
+    #[test]
+    fn map_edge_fires_on_enter_and_exit_wall5() {
+        let _g = locked();
+        *LAST_MAP.lock().unwrap() = None;
+        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), Some(MapTransition::EnterWall5));
+        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_start")), Some(MapTransition::ExitWall5));
+        assert_eq!(observe_map_edge(&kv("mp_coop_start")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), Some(MapTransition::EnterWall5));
+        assert_eq!(observe_map_edge(&kv("mp_coop_lobby_2")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), Some(MapTransition::EnterWall5));
+    }
+
+    #[test]
+    fn transition_signal_fires_only_on_wall5_to_start() {
+        let _g = locked();
+        *LAST_MAP.lock().unwrap() = None;
+        assert!(observe_map_update(&kv("mp_coop_wall_5")).is_none());
+        assert_eq!(observe_map_update(&kv("mp_coop_start")), Some("mp_coop_wall_5->mp_coop_start"));
+        assert!(observe_map_update(&kv("mp_coop_wall_5")).is_none());
+        assert!(observe_map_update(&kv("mp_coop_start")).is_some());
+        assert!(observe_map_update(&kv("mp_coop_wall_4")).is_none());
+        assert!(observe_map_update(&kv("mp_coop_start")).is_none());
+        assert!(observe_map_update(&kv("mp_coop_wall_5")).is_none());
+        assert!(observe_map_update(&kv("mp_coop_other")).is_none());
+    }
+
+    #[test]
+    fn junk_messages_never_panic_or_signal() {
+        let _g = locked();
+        assert!(observe_map_update(&[]).is_none());
+        assert!(observe_map_update(&[0u8; 32]).is_none());
+        assert!(observe_map_update(b"no map here").is_none());
+    }
+}

@@ -220,3 +220,123 @@ pub fn send_frame(s: &mut TcpStream, b: &[u8], deadline: Instant) -> io::Result<
     }
     Ok(())
 }
+
+use std::sync::Mutex;
+
+pub struct CmTransport {
+    inner: CmTransportInner,
+    pub envelope: Envelope,
+}
+
+enum CmTransportInner {
+    Tcp(Mutex<TcpStream>),
+    Ws(Mutex<WsState>),
+}
+
+struct WsState {
+    ch: crate::steam_ws::WsChannel,
+    pending: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl CmTransport {
+    pub fn tcp(stream: TcpStream, envelope: Envelope) -> Self {
+        Self {
+            inner: CmTransportInner::Tcp(Mutex::new(stream)),
+            envelope,
+        }
+    }
+
+    pub fn ws(channel: crate::steam_ws::WsChannel) -> Self {
+        Self {
+            inner: CmTransportInner::Ws(Mutex::new(WsState {
+                ch: channel,
+                pending: std::collections::VecDeque::new(),
+            })),
+            envelope: Envelope::legacy(),
+        }
+    }
+
+    pub fn is_ws(&self) -> bool {
+        matches!(self.inner, CmTransportInner::Ws(_))
+    }
+
+    pub fn transport_name(&self) -> &'static str {
+        match self.inner {
+            CmTransportInner::Tcp(_) => "tcp",
+            CmTransportInner::Ws(_) => "ws",
+        }
+    }
+
+    pub fn send_message(&self, message: &[u8], deadline: Instant) -> io::Result<()> {
+        match &self.inner {
+            CmTransportInner::Tcp(stream) => {
+                let mut s = stream.lock().map_err(|_| bad("transport_poisoned"))?;
+                send_frame(&mut s, &self.envelope.encode(message), deadline)
+            }
+            CmTransportInner::Ws(st) => {
+                let mut s = st.lock().map_err(|_| bad("transport_poisoned"))?;
+                s.ch.send(message)
+            }
+        }
+    }
+
+    pub fn recv_message(&self, deadline: Instant) -> io::Result<Vec<u8>> {
+        match &self.inner {
+            CmTransportInner::Tcp(stream) => {
+                let mut s = stream.lock().map_err(|_| bad("transport_poisoned"))?;
+                let frame = read_frame(&mut s, deadline)?;
+                self.envelope.decode(&frame)
+            }
+            CmTransportInner::Ws(st) => {
+                loop {
+                    {
+                        let mut s = st.lock().map_err(|_| bad("transport_poisoned"))?;
+                        if let Some(out) = s.pending.pop_front() {
+                            return Ok(out);
+                        }
+                        if let Some(frame) = s
+                            .ch
+                            .recv_slice(Instant::now() + Duration::from_millis(60))?
+                        {
+                            for m in crate::steam_ws::unwrap_envelope(&frame) {
+                                let mut out =
+                                    Vec::with_capacity(8 + m.header.len() + m.body.len());
+                                out.extend((m.emsg | 0x8000_0000).to_le_bytes());
+                                out.extend((m.header.len() as u32).to_le_bytes());
+                                out.extend(&m.header);
+                                out.extend(&m.body);
+                                s.pending.push_back(out);
+                            }
+                            if let Some(out) = s.pending.pop_front() {
+                                return Ok(out);
+                            }
+                            continue;
+                        }
+                        if s.ch.idle_secs() >= 20 {
+                            let _ = s.ch.send_keepalive();
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "ws_frame_timeout"));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        match &self.inner {
+            CmTransportInner::Tcp(stream) => {
+                if let Ok(s) = stream.lock() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            CmTransportInner::Ws(st) => {
+                if let Ok(mut s) = st.lock() {
+                    s.ch.shutdown();
+                }
+            }
+        }
+    }
+}

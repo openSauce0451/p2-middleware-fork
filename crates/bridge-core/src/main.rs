@@ -572,13 +572,126 @@ fn serve(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 fn probe(address: SocketAddr) -> io::Result<()> {
-    let (socket, _) = channel::connect(address, Instant::now() + Duration::from_secs(15))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    if let Ok(hosts) = p2_bridge_core::auth::directory_ws() {
+        for host in hosts.iter().take(4) {
+            match p2_bridge_core::steam_ws::WsChannel::connect(
+                host,
+                443,
+                Instant::now() + Duration::from_secs(8),
+            ) {
+                Ok(ch) => {
+                    event(
+                        "official_handshake_pass",
+                        json!({"endpoint":format!("wss://{host}/cmsocket/"),"transport":"ws","result":1,"application_login_sent":false}),
+                    );
+                    drop(ch);
+                    return Ok(());
+                }
+                Err(e) => {
+                    event(
+                        "ws_probe_attempt_failed",
+                        json!({"host": host, "error": e.to_string()}),
+                    );
+                }
+            }
+        }
+    }
+    let (socket, _) = channel::connect(address, deadline)?;
     drop(socket);
     event(
         "official_handshake_pass",
-        json!({"endpoint":address.to_string(),"result":1,"application_login_sent":false}),
+        json!({"endpoint":address.to_string(),"transport":"tcp","result":1,"application_login_sent":false}),
     );
     Ok(())
+}
+
+fn probe_ws(host: &str) -> io::Result<()> {
+    use p2_bridge_core::protocol as p;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ch = p2_bridge_core::steam_ws::WsChannel::connect(host, 443, deadline)?;
+    let io = std::cell::RefCell::new(ch);
+
+    let mut body = Vec::new();
+    p::vi(1, p::MODERN_PROTOCOL, &mut body);
+    io.borrow_mut().send(&p::message(9805, &[], &body))?;
+
+    let mut header = Vec::new();
+    p::fixed64(1, 0x01a0_0000_0000_0000, &mut header);
+    p::vi(2, 0, &mut header);
+    let mut body = Vec::new();
+    p::vi(1, p::MODERN_PROTOCOL, &mut body);
+    p::vi(7, 20, &mut body);
+    p::bin(6, b"english", &mut body);
+    io.borrow_mut().send(&p::message(5514, &header, &body))?;
+
+    for _ in 0..16 {
+        let frame = io.borrow_mut().recv(deadline)?;
+        let inner = p2_bridge_core::steam_ws::unwrap_envelope(&frame);
+        let wrapped = p2_bridge_core::protocol::id(&frame).ok() == Some(1);
+        for m in &inner {
+            if m.emsg == 751 {
+                let mut res = 0u64;
+                let mut i = 0;
+                while i < m.body.len() {
+                    let (tag, adv) = (m.body[i] as u64, 1usize);
+                    i += adv;
+                    let field = (tag >> 3) as u32;
+                    let wire = (tag & 7) as u8;
+                    if wire == 0 {
+                        let mut v = 0u64;
+                        let mut shift = 0;
+                        while i < m.body.len() {
+                            let b = m.body[i];
+                            v |= ((b & 0x7f) as u64) << shift;
+                            i += 1;
+                            if b & 0x80 == 0 {
+                                break;
+                            }
+                            shift += 7;
+                        }
+                        if field == 1 {
+                            res = v;
+                        }
+                    } else if wire == 2 {
+                        let mut ln = 0u64;
+                        let mut shift = 0;
+                        while i < m.body.len() {
+                            let b = m.body[i];
+                            ln |= ((b & 0x7f) as u64) << shift;
+                            i += 1;
+                            if b & 0x80 == 0 {
+                                break;
+                            }
+                            shift += 7;
+                        }
+                        i += ln as usize;
+                    } else if wire == 1 {
+                        i += 8;
+                    } else if wire == 5 {
+                        i += 4;
+                    } else {
+                        break;
+                    }
+                }
+                event(
+                    "official_encrypted_probe",
+                    json!({
+                        "anonymous": true,
+                        "transport": "ws",
+                        "host": host,
+                        "emsg_1_multi_envelope": wrapped,
+                        "inner_messages": inner.len(),
+                        "eresult": res,
+                        "player_credentials_sent": false,
+                        "ps3_connected": false,
+                    }),
+                );
+                return Ok(());
+            }
+        }
+    }
+    Err(bad("probe_no_logon_response"))
 }
 fn probe_encrypted(address: SocketAddr) -> io::Result<()> {
     use p2_bridge_core::protocol as p;
@@ -628,6 +741,7 @@ fn run() -> io::Result<()> {
     match args.first().map(String::as_str) {
         Some("serve") => serve(&args[1..]),
         Some("probe") if args.len() == 2 => probe(args[1].parse().map_err(|_| bad("endpoint"))?),
+        Some("probe-ws") if args.len() == 2 => probe_ws(&args[1]),
         Some("probe-encrypted") if args.len() == 2 => {
             probe_encrypted(args[1].parse().map_err(|_| bad("endpoint"))?)
         }
@@ -640,6 +754,11 @@ fn run() -> io::Result<()> {
                     .map(|a| a.to_string())
                     .collect::<Vec<_>>())
             );
+            Ok(())
+        }
+        #[cfg(feature = "web-auth")]
+        Some("directory-ws") if args.len() == 1 => {
+            println!("{}", json!(p2_bridge_core::auth::directory_ws()?));
             Ok(())
         }
         #[cfg(feature = "web-auth")]
@@ -656,7 +775,7 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("portal2-gateway directory | probe <CM-IP:port> | authorize --qr <local.svg> <CM-IP:port> | serve [--bind private-IP:port --peer PS3-IP --seconds 600 --sessions 3 (max 86400 / 1000) --search-platform preserve|any --search-distance preserve|worldwide --advertise-platform preserve|default --sync-engine true|false --udp-ports 27017 --udp-upstream <CM-IP:port> --tunnel-ps3 <REMOTE-PS3-IP> --tunnel-port <REMOTE-PS3-PORT> --tunnel-wire <OWN-PORT> --tunnel-peer <PUBLIC-IP:PORT> --tunnel-key <BASE64> (legacy manual path — the GUI pipes the key via stdin auth.tunnel_key; stdin wins) [--tunnel-band FIRST-LAST] [--tunnel-mode console-internet|console-lan|pc-internet]] [--tunnel-stun-advertise IP:PORT]\nAuthorize stdout contains credentials: connect it directly to serve stdin over a local pipe or SSH. Tunnel flags are all-or-nothing. --gameserver-port: public-lobby proxy serving port, default 27050 (top of Valve's published client range); auto-moves to 27016 when the tunnel owns 27050 in the same run.");
+            eprintln!("portal2-gateway directory | directory-ws | probe <CM-IP:port> | probe-ws <ws-host> | authorize --qr <local.svg> <CM-IP:port> | serve [--bind private-IP:port --peer PS3-IP --seconds 600 --sessions 3 (max 86400 / 1000) --search-platform preserve|any --search-distance preserve|worldwide --advertise-platform preserve|default --sync-engine true|false --udp-ports 27017 --udp-upstream <CM-IP:port> --tunnel-ps3 <REMOTE-PS3-IP> --tunnel-port <REMOTE-PS3-PORT> --tunnel-wire <OWN-PORT> --tunnel-peer <PUBLIC-IP:PORT> --tunnel-key <BASE64> (legacy manual path — the GUI pipes the key via stdin auth.tunnel_key; stdin wins) [--tunnel-band FIRST-LAST] [--tunnel-mode console-internet|console-lan|pc-internet]] [--tunnel-stun-advertise IP:PORT]\nAuthorize stdout contains credentials: connect it directly to serve stdin over a local pipe or SSH. Tunnel flags are all-or-nothing. --gameserver-port: public-lobby proxy serving port, default 27050 (top of Valve's published client range); auto-moves to 27016 when the tunnel owns 27050 in the same run.");
             Err(bad("usage"))
         }
     }
