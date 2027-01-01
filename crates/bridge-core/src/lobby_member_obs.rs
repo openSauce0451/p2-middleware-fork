@@ -135,24 +135,48 @@ use std::sync::Mutex;
 static LAST_MAP: Mutex<Option<String>> = Mutex::new(None);
 
 fn extract_map(message: &[u8]) -> Option<String> {
-    let mut prev: &[u8] = &[];
-    for run in message.split(|b| *b == 0) {
-        if !run.is_empty() && run.iter().all(|b| (0x20..=0x7e).contains(b)) {
-            if prev == b"map" {
-                return std::str::from_utf8(run).ok().map(str::to_string);
+    if !message.windows(b"SysSession::OnUpdate".len()).any(|w| w == b"SysSession::OnUpdate") {
+        return None;
+    }
+    let runs: Vec<&[u8]> = message.split(|b| *b == 0).collect();
+    for (index, run) in runs.iter().enumerate() {
+        if strip_type_tag(run) != b"map" {
+            continue;
+        }
+        for candidate in runs.iter().skip(index + 1).take(4) {
+            if candidate.is_empty() || !candidate.iter().all(|b| (0x20..=0x7e).contains(b)) {
+                continue;
             }
-            prev = run;
-        } else {
-            prev = &[];
+            if is_map_value(candidate) {
+                return std::str::from_utf8(strip_type_tag(candidate))
+                    .ok()
+                    .map(str::to_string);
+            }
+            break;
         }
     }
     None
 }
 
+fn strip_type_tag(run: &[u8]) -> &[u8] {
+    match run {
+        [tag, rest @ ..] if !(0x20..=0x7e).contains(tag) => rest,
+        _ => run,
+    }
+}
+
+fn is_map_value(run: &[u8]) -> bool {
+    strip_type_tag(run).starts_with(b"mp_coop_")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapTransition {
-    EnterWall5,
-    ExitWall5,
+    EnterCourse,
+    ExitCourse,
+}
+
+pub fn is_chapter_map(map: &str) -> bool {
+    map.starts_with("mp_coop_") && map != "mp_coop_start"
 }
 
 pub fn observe_map_edge(message: &[u8]) -> Option<MapTransition> {
@@ -161,28 +185,24 @@ pub fn observe_map_edge(message: &[u8]) -> Option<MapTransition> {
     let prev = slot.clone();
     *slot = Some(map.clone());
     match prev.as_deref() {
-        Some("mp_coop_wall_5") if map == "mp_coop_start" => {
-            event("lobby_map_transition", json!({"from": "mp_coop_wall_5", "to": "mp_coop_start"}));
-            Some(MapTransition::ExitWall5)
+        None => None,
+        Some(old) if !is_chapter_map(old) && is_chapter_map(&map) => {
+            event("lobby_map_transition", json!({"from": old, "to": map}));
+            Some(MapTransition::EnterCourse)
         }
-        p if map == "mp_coop_wall_5" && p != Some("mp_coop_wall_5") => {
-            event("lobby_map_transition", json!({"to": "mp_coop_wall_5"}));
-            Some(MapTransition::EnterWall5)
+        Some(old) if is_chapter_map(old) && !is_chapter_map(&map) => {
+            event("lobby_map_transition", json!({"from": old, "to": map}));
+            Some(MapTransition::ExitCourse)
         }
         _ => None,
     }
 }
 
 pub fn observe_map_update(message: &[u8]) -> Option<&'static str> {
-    let map = extract_map(message)?;
-    let mut slot = LAST_MAP.lock().ok()?;
-    let transitioned = slot.as_deref() == Some("mp_coop_wall_5") && map == "mp_coop_start";
-    *slot = Some(map);
-    if transitioned {
-        event("lobby_map_transition", json!({"from": "mp_coop_wall_5", "to": "mp_coop_start"}));
-        Some("mp_coop_wall_5->mp_coop_start")
-    } else {
-        None
+    match observe_map_edge(message) {
+        Some(MapTransition::EnterCourse) => Some("start->course"),
+        Some(MapTransition::ExitCourse) => Some("course->start"),
+        None => None,
     }
 }
 
@@ -200,7 +220,7 @@ mod map_tests {
     }
 
     fn kv(map: &str) -> Vec<u8> {
-        let mut v = b"SysSession::OnUpdate\x00update\x00game\x00state\x00game\x00map\x00".to_vec();
+        let mut v = b"SysSession::OnUpdate\x00update\x00game\x00\x01state\x00game\x00\x01map\x00".to_vec();
         v.extend_from_slice(map.as_bytes());
         v.push(0);
         v.extend_from_slice(&[0x0b, 0x0b, 0x0b, 0x0b]);
@@ -214,30 +234,71 @@ mod map_tests {
     }
 
     #[test]
-    fn map_edge_fires_on_enter_and_exit_wall5() {
+    fn extracts_map_from_real_tagged_payload() {
         let _g = locked();
-        *LAST_MAP.lock().unwrap() = None;
-        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), Some(MapTransition::EnterWall5));
-        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), None);
-        assert_eq!(observe_map_edge(&kv("mp_coop_start")), Some(MapTransition::ExitWall5));
-        assert_eq!(observe_map_edge(&kv("mp_coop_start")), None);
-        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), Some(MapTransition::EnterWall5));
-        assert_eq!(observe_map_edge(&kv("mp_coop_lobby_2")), None);
-        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), Some(MapTransition::EnterWall5));
+        let blob = b"\xd6\x19\x00\x80\x14\x00\x00\x00\x09m\xb6\xcb\x09\x01\x00\x10\x01\x10\x8c\xa7\xeb\x9d\xff\xff\xff\xff\xff\x01\x08\xec\x04\x11Su\xb0\xe7\x00\x00\x86\x01\x19\xa5\x81X\x01\x01\x00\x10\x01\x22K\x00\x00\x07\xd1\x00SysSession::OnUpdate\x00\x00update\x00game\x00\x01state\x00game\x00\x01map\x00mp_coop_doors\x00\x0b\x0b\x0b\x0b";
+        assert_eq!(extract_map(blob).as_deref(), Some("mp_coop_doors"));
+        let player_info = b"\x00SysSession::Command\x00\x00Game::PlayerInfo\x00\x01run\x00host\x00\x07xuid\x00\x01\x10\x00\x01\x09\xcb\xb6m\x00game\x00\x02mp_coop_start\x00\x00\x00\x00\x01\x02sixense_features\x00\x00\x00\x00\x01\x0b\x0b\x0b\x0b";
+        assert_eq!(extract_map(player_info), None);
     }
 
     #[test]
-    fn transition_signal_fires_only_on_wall5_to_start() {
+    fn map_edge_fires_on_enter_and_exit_course() {
         let _g = locked();
         *LAST_MAP.lock().unwrap() = None;
-        assert!(observe_map_update(&kv("mp_coop_wall_5")).is_none());
-        assert_eq!(observe_map_update(&kv("mp_coop_start")), Some("mp_coop_wall_5->mp_coop_start"));
-        assert!(observe_map_update(&kv("mp_coop_wall_5")).is_none());
-        assert!(observe_map_update(&kv("mp_coop_start")).is_some());
-        assert!(observe_map_update(&kv("mp_coop_wall_4")).is_none());
+        assert_eq!(observe_map_edge(&kv("mp_coop_start")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), Some(MapTransition::EnterCourse));
+        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_start")), Some(MapTransition::ExitCourse));
+        assert_eq!(observe_map_edge(&kv("mp_coop_start")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_wall_5")), Some(MapTransition::EnterCourse));
+        assert_eq!(observe_map_edge(&kv("mp_coop_lobby_2")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_lobby_2")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_doors")), None);
+        assert_eq!(observe_map_edge(&kv("mp_coop_start")), Some(MapTransition::ExitCourse));
+    }
+
+    #[test]
+    fn course_edges_cover_every_course_map() {
+        let _g = locked();
+        *LAST_MAP.lock().unwrap() = None;
+        assert_eq!(observe_map_edge(&kv("mp_coop_start")), None);
+        for chapter in [
+            "mp_coop_doors",
+            "mp_coop_race_2",
+            "mp_coop_laser_2",
+            "mp_coop_rat_maze",
+            "mp_coop_laser_crusher",
+            "mp_coop_teambts",
+        ] {
+            assert_eq!(
+                observe_map_edge(&kv(chapter)),
+                Some(MapTransition::EnterCourse),
+                "entering {chapter}"
+            );
+            assert_eq!(observe_map_edge(&kv(chapter)), None, "echo of {chapter}");
+            assert_eq!(
+                observe_map_edge(&kv("mp_coop_start")),
+                Some(MapTransition::ExitCourse),
+                "exiting {chapter}"
+            );
+            assert_eq!(observe_map_edge(&kv("mp_coop_start")), None);
+        }
+    }
+
+    #[test]
+    fn transition_signal_fires_only_on_course_edges() {
+        let _g = locked();
+        *LAST_MAP.lock().unwrap() = None;
         assert!(observe_map_update(&kv("mp_coop_start")).is_none());
+        assert_eq!(observe_map_update(&kv("mp_coop_wall_5")), Some("start->course"));
         assert!(observe_map_update(&kv("mp_coop_wall_5")).is_none());
-        assert!(observe_map_update(&kv("mp_coop_other")).is_none());
+        assert_eq!(observe_map_update(&kv("mp_coop_start")), Some("course->start"));
+        assert!(observe_map_update(&kv("mp_coop_start")).is_none());
+        assert_eq!(observe_map_update(&kv("mp_coop_lobby_2")), Some("start->course"));
+        assert!(observe_map_update(&kv("mp_coop_doors")).is_none());
+        assert!(observe_map_update(&kv("mp_coop_lobby_2")).is_none());
+        assert_eq!(observe_map_update(&kv("mp_coop_start")), Some("course->start"));
     }
 
     #[test]
