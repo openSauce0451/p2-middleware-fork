@@ -17,13 +17,13 @@ pub fn observe_map_edge(message: &[u8]) {
         return;
     };
     match edge {
-        crate::lobby_member_obs::MapTransition::EnterWall5 => {
+        crate::lobby_member_obs::MapTransition::EnterCourse => {
             COURSE3_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
-            event("stats_guard_course3_armed", json!({"trigger": "enter mp_coop_wall_5"}));
+            event("stats_guard_course3_armed", json!({"trigger": "enter coop course run"}));
         }
-        crate::lobby_member_obs::MapTransition::ExitWall5 => {
+        crate::lobby_member_obs::MapTransition::ExitCourse => {
             COURSE3_ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
-            event("stats_guard_course3_disarmed", json!({"trigger": "exit mp_coop_wall_5 -> mp_coop_start"}));
+            event("stats_guard_course3_disarmed", json!({"trigger": "leave coop course run for mp_coop_start"}));
         }
     }
 }
